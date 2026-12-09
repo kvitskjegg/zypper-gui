@@ -1,5 +1,5 @@
 #!/bin/bash
-# Zypper GUI 0.1.5-yad – Bash og YAD
+# Zypper GUI 0.1.7-yad – Bash og YAD
 export LC_ALL=C.UTF-8
 umask 077
 APP='Zypper GUI'
@@ -238,32 +238,63 @@ manage_locks() {
         esac
     done
 }
+# Same distribusjonsval for førehandsvising og systemoppdatering.
+update_command() {
+    local ID='' NAME='' VERSION_ID=''
+    source /etc/os-release
+    case "${ID,,} ${NAME,,}" in
+        *tumbleweed*|*slowroll*) printf '%s\n' dup;;
+        *) printf '%s\n' update;;
+    esac
+}
+# Bruk ein ekte terminal for alle spørsmål frå Zypper.
+interactive_update() {
+    local cmd=$1
+    case $cmd in dup|update) ;; *) return 1;; esac
+    command -v konsole >/dev/null || {
+        error 'Konsole is required for interactive updates. Install konsole or use Myrlyn.'
+        return 1
+    }
+    # Vent til terminalen vert lukka, slik at GUI-låsen vert halden.
+    # Ingen --non-interactive eller automatisk svar på spørsmål.
+    konsole --nofork --hold -e /usr/bin/pkexec "$Z" "$cmd"
+}
 available_updates() {
-    local rc
-    local -a rows
-    run 'Checking available updates' "$work/updates" "$Z" --no-refresh list-updates; rc=$?
-    if (( rc != 0 )); then show 'Available updates' "$work/updates"; return; fi
-    mapfile -d '' -t rows < <(awk -F'|' 'NF>=6 {for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i); if($1=="v") for(i=1;i<=6;i++)printf "%s%c",$i,0}' "$work/updates")
-    if ((${#rows[@]} == 0)); then show 'Available updates' "$work/updates"; return; fi
-    q --list --title='Available updates' --text='Updates reported by zypper list-updates (not a full distribution upgrade preview).' \
-        --column=Status --column=Repository --column=Package --column='Current version' --column='Available version' --column=Architecture \
-        --width=1050 --height=500 --grid-lines=horizontal --search-column=3 --ok-label=Close "${rows[@]}" >/dev/null
+    local cmd rc choice label
+    cmd=$(update_command)
+    if [[ $cmd == dup ]]; then label='Run Zypper dup'; else label='Install updates'; fi
+    while true; do
+        run 'Checking available updates' "$work/updates" \
+            pkexec "$Z" --non-interactive "$cmd" --dry-run; rc=$?
+        # Også ved konflikt kan brukaren velja interaktiv oppgradering.
+        yad --name=zypper-gui --class=zypper-gui --center --on-top \
+            --window-icon=zypper-gui --no-markup --text-info \
+            --title="Available updates (preview, exit status $rc)" \
+            --filename="$work/updates" --width=900 --height=500 \
+            --fontname='Monospace 10' \
+            --button='Refresh!view-refresh:10' \
+            --button="$label!utilities-terminal:11" \
+            --button='Myrlyn!system-software-install:12' \
+            --button='Close!window-close:0' >/dev/null
+        choice=$?
+        case $choice in
+            10) continue;;
+            11) interactive_update "$cmd"; return;;
+            12) myrlyn; return;;
+            *) return;;
+        esac
+    done
 }
 myrlyn() {
     if command -v myrlyn-sudo >/dev/null; then myrlyn-sudo 9>&- >/dev/null 2>&1 & disown; else error 'Myrlyn is not installed.'; fi
 }
 system_update() {
-    local action cmd=update
-    # Tumbleweed og Slowroll nyttar dist-upgrade; Leap nyttar update.
-    local ID='' NAME='' VERSION_ID=''
-    source /etc/os-release
-    case "${ID,,} ${NAME,,}" in *tumbleweed*|*slowroll*) cmd=dup;; esac
+    local action cmd
+    cmd=$(update_command)
     action=$(menu 'System update' "Update with zypper $cmd" 'Open Myrlyn' 'Back') || return
     case $action in
         "Update with zypper $cmd")
-            if ask 'Verify installed packages before updating?'; then transaction 'Verify installed packages' verify || return; fi
-            admin 'Refresh repositories' refresh || return
-            transaction 'System update' "$cmd";;
+            interactive_update "$cmd";;
         'Open Myrlyn') myrlyn;;
     esac
 }
@@ -301,7 +332,7 @@ yad \
     --class=zypper-gui \
     --center \
     --window-icon=zypper-gui \
-    '--title=Zypper GUI 0.1.5' \
+    '--title=Zypper GUI 0.1.7' \
     --form \
     --columns=3 \
     '--text=<span size="xx-large" weight="bold">Zypper GUI</span>
