@@ -23,7 +23,7 @@ Zypper package manager, written in Bash using YAD.
 - openSUSE Leap
 
 ## Installation
-
+Download rpm from https://software.opensuse.org/package/zypper-gui/
 sudo zypper install zypper-gui
 
 ## Usage
