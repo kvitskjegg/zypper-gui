@@ -1,0 +1,335 @@
+#!/bin/bash
+# Zypper GUI 0.1.5-yad – Bash og YAD
+export LC_ALL=C.UTF-8
+umask 077
+APP='Zypper GUI'
+Z=/usr/bin/zypper
+# Tilpass dialogane til YAD (GTK).
+q() {
+    local arg mode='' label='' result rc
+    local -a args=()
+    for arg in "$@"; do
+        case $arg in
+            --info) mode=info; args+=(--image=dialog-information);;
+            --error) mode=error; args+=(--image=dialog-error);;
+            --question) mode=question; args+=(--image=dialog-question);;
+            --list) mode=list; args+=("$arg" --separator='');;
+            --entry|--file|--text-info|--progress) mode=${arg#--}; args+=("$arg");;
+            --ok-label=*) label=${arg#*=};;
+            --no-cancel) :;;
+            *) args+=("$arg");;
+        esac
+    done
+    case $mode in
+        info|error|text-info) args+=(--button="${label:-Close}:0");;
+        question) args+=(--button=No:1 --button=Yes:0);;
+        progress) args+=(--no-buttons --undecorated);;
+        *) args+=(--button=Cancel:1 --button=OK:0);;
+    esac
+    yad --name=zypper-gui --class=zypper-gui --center --on-top --window-icon=zypper-gui --no-markup "${args[@]}"
+}
+info() { q --info --title="$APP" --text="$1"; }
+error() { q --error --title="$APP" --text="$1"; }
+ask() { q --question --title="$APP" --text="$1" --width=550; }
+for dep in yad pkexec zypper flock; do
+    command -v "$dep" >/dev/null || { printf 'Missing dependency: %s\n' "$dep" >&2; exit 1; }
+done
+if (( EUID == 0 )); then error 'Run this program as a normal user.'; exit 1; fi
+logdir="${XDG_STATE_HOME:-$HOME/.local/state}/zypper-gui"
+mkdir -p "$logdir" || exit 1
+work=$(mktemp -d) || exit 1
+trap 'rm -rf -- "$work"' EXIT
+
+# Felles dialogar og loggar. Ingen automatisk godkjenning av ukjende nøklar.
+show() { q --text-info --title="$1" --filename="$2" --width=900 --height=500 --fontname=Monospace\ 10 --ok-label=Close; }
+run() {
+    local title=$1 file=$2 pid rc; shift 2
+    "$@" >"$file" 2>&1 & pid=$!
+    (
+        while kill -0 "$pid" 2>/dev/null; do
+            printf '# %s ...\n' "$title"; sleep 0.5
+        done
+        echo 100
+    ) | q --progress --title="$APP" --text="$title ..." --pulsate --auto-close --no-cancel --width=500 >/dev/null
+    wait "$pid"; rc=$?
+    return "$rc"
+}
+admin() {
+    local title=$1 log rc; shift
+    log=$(mktemp "$logdir/$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || return 1
+    run "$title" "$log" pkexec "$Z" --non-interactive "$@"; rc=$?
+    if (( rc == 0 )); then show "$title – completed" "$log"; else show "$title – exit status $rc" "$log"; fi
+    return "$rc"
+}
+readonly_cmd() {
+    local title=$1; shift
+    run "$title" "$work/output" "$Z" --no-refresh "$@"
+    show "$title" "$work/output"
+}
+# Køyr ei simulering før installering, fjerning eller oppdatering.
+# Ved konfliktar vert Myrlyn tilrådd framfor automatisk konfliktløysing.
+transaction() {
+    local title=$1 cmd=$2 rc; shift 2
+    run "Preview: $title" "$work/preview" pkexec "$Z" --no-refresh --non-interactive "$cmd" --dry-run "$@"; rc=$?
+    show "Preview: $title (exit status $rc)" "$work/preview"
+    if (( rc != 0 )); then error 'Preview failed. No transaction was started. Use Myrlyn to resolve conflicts.'; return 1; fi
+    ask "$(printf 'Apply the package changes shown in the preview?\n\n%s' "$title")" || return 1
+    # Solver kan rekna ut transaksjonen på nytt; ikkje oppdater metadata mellom stega.
+    local log
+    log=$(mktemp "$logdir/$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || return 1
+    run "$title" "$log" pkexec "$Z" --no-refresh --non-interactive "$cmd" "$@"; rc=$?
+    show "$title – exit status $rc" "$log"
+    return "$rc"
+}
+package_entry() {
+    local action=$1 pkg
+    pkg=$(q --entry --title="$action package" --text='Enter an exact package name:' --width=500) || return
+    [[ $pkg =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+:-]*$ ]] || { error 'Invalid package name.'; return; }
+    case $action in Install) transaction "Install $pkg" install -- "$pkg";; Remove) transaction "Remove $pkg" remove -- "$pkg";; esac
+}
+# Installer ei lokal RPM-fil med same førehandsvising som andre pakkar.
+install_rpm() {
+    local selection file
+    local -a files
+    selection=$(q --file --multiple --separator=$'\x1f' --title='Choose RPM packages to install' --file-filter='RPM packages | *.rpm') || return
+    [[ -n $selection ]] || return
+    IFS=$'\x1f' read -r -a files <<< "$selection"
+    for file in "${files[@]}"; do
+        [[ $file == /* && $file == *.rpm && -f $file && -r $file ]] || { error 'Choose readable local RPM files.'; return 1; }
+    done
+    transaction "Install ${#files[@]} local RPM package(s)" install -- "${files[@]}"
+}
+search_packages() {
+    local term selected action pkg ver arch repo rc
+    local -a rows filter=()
+    local scope
+    scope=$(menu 'Search packages' 'All packages' 'Installed packages' 'Back') || return
+    case $scope in 'Installed packages') filter=(--installed-only);; 'All packages') :;; *) return;; esac
+    while true; do
+        term=$(q --entry --title='Search packages' --text='Enter a package name or search term:' --width=550) || return
+        [[ -n $term ]] || continue
+        run 'Searching packages' "$work/search" "$Z" --no-refresh search -s "${filter[@]}" -- "$term"; rc=$?
+        if (( rc != 0 )); then show 'Search results' "$work/search"; continue; fi
+        # Status, namn, type, versjon, arkitektur og pakkebrønn frå zypper-tabellen.
+        mapfile -d '' -t rows < <(awk -F'|' 'NF>=6 {for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i); if($3=="package") for(i=1;i<=6;i++)printf "%s%c",$i,0}' "$work/search")
+        if ((${#rows[@]} == 0)); then info 'No binary packages found.'; continue; fi
+        selected=$(q --list --title='Search results' --text='Select a package for more actions:' --column=Status --column=Package --column=Type --column=Version --column=Architecture --column=Repository --print-column=2 --width=1100 --height=500 --search-column=2 --grid-lines=horizontal "${rows[@]}") || continue
+        [[ $selected =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+:-]*$ ]] || continue
+        while true; do
+            action=$(menu "$selected" 'Package info' 'Install package' 'Remove package' 'Lock package' 'Unlock package' 'Back') || break
+            case $action in
+                'Package info') readonly_cmd "Information: $selected" info -- "$selected";;
+                'Install package') transaction "Install $selected" install -- "$selected"; break;;
+                'Remove package') transaction "Remove $selected" remove -- "$selected"; break;;
+                'Lock package') add_lock "$selected";;
+                'Unlock package') manage_locks "$selected";;
+                *) break;;
+            esac
+        done
+    done
+}
+menu() {
+    local title=$1; shift
+    q --list --title="$title" --text='Choose an action:' --column=Action --print-column=1 --width=500 --height=420 --no-headers "$@"
+}
+# Pakkebrønnar – bruk alias i staden for nummer.
+repo_rows() {
+    local mode=$1
+    awk -F'|' -v mode="$mode" '/^[[:space:]]*[0-9]+[[:space:]]*\|/ {for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i); if(mode=="active" && $4!="Yes")next; for(i=1;i<=4;i++)printf "%s%c",$i,0; for(i=8;i<=10;i++)printf "%s%c",$i,0}' "$work/repos"
+}
+repo_add() {
+    local address alias
+    address=$(q --entry --title='Add repository' --text='Repository URL:' --width=600) || return
+    alias=$(q --entry --title='Add repository' --text='Repository alias:' --width=500) || return
+    [[ $address =~ ^(https?|ftp|file)://[^[:space:]]+$ && $alias =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.:-]*$ ]] || { error 'Invalid URL or alias.'; return; }
+    ask "$(printf 'Add repository %s?\n%s' "$alias" "$address")" && admin 'Add repository' ar -f -- "$address" "$alias"
+}
+# Pakkebrønnbehandling: aktive pakkebrønnar er standardvisinga.
+repositories() {
+    local mode=active selected rc priority details toggle label current
+    local -a rows
+    while true; do
+        if ! "$Z" --no-refresh lr -d >"$work/repos" 2>&1; then
+            show 'Repository error' "$work/repos"; return 1
+        fi
+        mapfile -d '' -t rows < <(repo_rows "$mode")
+        if [[ $mode == active ]]; then
+            toggle='All repositories!folder-open:10'; label='Active repositories'
+        else
+            toggle='Active only!folder:10'; label='All repositories'
+        fi
+        selected=$(yad --name=zypper-gui --class=zypper-gui --center --on-top \
+            --window-icon=zypper-gui --title='Manage repositories' --no-markup \
+            --text="$label — select a repository to manage." \
+            --list --column=Nr. --column=Alias --column=Name --column=Enabled \
+            --column=Priority --column=Type --column=Address \
+            --print-column=2 --separator='' --width=1250 --height=500 \
+            --search-column=2 --grid-lines=horizontal \
+            --button="$toggle" --button='Add!list-add:11' \
+            --button='Remove!list-remove:12' --button='Enable!emblem-default:13' \
+            --button='Disable!process-stop:14' --button='Priority!preferences-system:15' \
+            --button='Details!dialog-information:0' --button='Refresh!view-refresh:16' \
+            --button='Back!go-previous:1' "${rows[@]}"); rc=$?
+        case $rc in
+            10) if [[ $mode == active ]]; then mode=all; else mode=active; fi; continue;;
+            11) repo_add; continue;;
+            16) admin 'Refresh repositories' refresh; continue;;
+            0|12|13|14|15) ;;
+            *) return;;
+        esac
+        [[ -n $selected && $selected != -* ]] || { info 'Select a repository first.'; continue; }
+        # Finn eksakt alias i lista, ikkje eit regulært uttrykk eller eit nummer.
+        details=$(REPO_ALIAS="$selected" awk -F'|' '
+            /^[[:space:]]*[0-9]+[[:space:]]*\|/ {
+                for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i)
+                if($2==ENVIRON["REPO_ALIAS"]) {
+                    printf "Alias: %s\nName: %s\nEnabled: %s\nGPG check: %s\nAuto refresh: %s\nKeep packages: %s\nPriority: %s\nType: %s\nAddress: %s\nService: %s\n",$2,$3,$4,$5,$6,$7,$8,$9,$10,$11
+                    exit
+                }
+            }' "$work/repos")
+        [[ -n $details ]] || { error 'Repository not found. Select it again.'; continue; }
+        case $rc in
+            0) printf '%s\n' "$details" >"$work/repo-details"; show 'Repository details' "$work/repo-details";;
+            12) ask "Remove repository $selected?" && admin 'Remove repository' rr -- "$selected";;
+            13) ask "Enable repository $selected?" && admin 'Enable repository' mr -e -- "$selected";;
+            14) ask "Disable repository $selected?" && admin 'Disable repository' mr -d -- "$selected";;
+            15) current=$(printf '%s\n' "$details" | sed -n 's/^Priority: //p')
+                priority=$(q --entry --title='Change repository priority' --text='Priority (lower number = higher priority):' --entry-text="$current") || continue
+                [[ $priority =~ ^[1-9][0-9]{0,8}$ ]] || { error 'Enter a positive integer.'; continue; }
+                ask "Set priority of $selected to $priority?" && admin 'Change repository priority' mr -p "$priority" -- "$selected";;
+        esac
+    done
+}
+# Pakkelåsar: bruk nummer for å fjerna éin bestemt lås.
+add_lock() {
+    local pkg=${1:-}
+    if [[ -z $pkg ]]; then
+        pkg=$(q --entry --title='Add package lock' --text='Enter an exact package name:' --width=550) || return
+    fi
+    [[ $pkg =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+-]*$ ]] || { error 'Invalid package name.'; return 1; }
+    ask "Lock $pkg? This can prevent installation, removal and updates." && admin "Lock $pkg" addlock -- "$pkg"
+}
+manage_locks() {
+    local filter=${1:-} selected rc
+    local -a rows
+    while true; do
+        if ! "$Z" --no-refresh locks >"$work/locks" 2>&1; then show 'Package locks' "$work/locks"; return 1; fi
+        mapfile -d '' -t rows < <(awk -F'|' -v filter="$filter" '/^[[:space:]]*[0-9]+[[:space:]]*\|/ {for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i); if(filter!="" && ($2!=filter || $3!="package"))next; for(i=1;i<=5;i++)printf "%s%c",$i,0}' "$work/locks")
+        selected=$(yad --name=zypper-gui --class=zypper-gui --center --on-top \
+            --window-icon=zypper-gui --title='Package locks' --no-markup \
+            --text='Select a lock to remove, or add a new package lock.' \
+            --list --column=Nr. --column=Package --column=Type --column=Repository --column=Comment \
+            --print-column=1 --separator='' --width=850 --height=420 --grid-lines=horizontal \
+            --button='Add lock!list-add:10' --button='Remove selected!list-remove:0' \
+            --button='Refresh!view-refresh:11' --button='Back!go-previous:1' "${rows[@]}"); rc=$?
+        case $rc in
+            10) add_lock "$filter";;
+            11) continue;;
+            0) [[ $selected =~ ^[0-9]+$ ]] || { info 'Select a lock first.'; continue; }
+               local details
+               details=$(awk -F'|' -v n="$selected" '$1 ~ /^[[:space:]]*[0-9]+[[:space:]]*$/ && $1+0==n+0 {print; exit}' "$work/locks")
+               [[ -n $details ]] || continue
+               ask "$(printf 'Remove this lock?\n\n%s' "$details")" || continue
+               if ! "$Z" --no-refresh locks >"$work/locks-current" 2>&1 || ! cmp -s "$work/locks" "$work/locks-current"; then
+                   error 'The lock list changed. Select the lock again.'; continue
+               fi
+               admin 'Remove package lock' removelock -- "$selected";;
+            *) return;;
+        esac
+    done
+}
+available_updates() {
+    local rc
+    local -a rows
+    run 'Checking available updates' "$work/updates" "$Z" --no-refresh list-updates; rc=$?
+    if (( rc != 0 )); then show 'Available updates' "$work/updates"; return; fi
+    mapfile -d '' -t rows < <(awk -F'|' 'NF>=6 {for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i); if($1=="v") for(i=1;i<=6;i++)printf "%s%c",$i,0}' "$work/updates")
+    if ((${#rows[@]} == 0)); then show 'Available updates' "$work/updates"; return; fi
+    q --list --title='Available updates' --text='Updates reported by zypper list-updates (not a full distribution upgrade preview).' \
+        --column=Status --column=Repository --column=Package --column='Current version' --column='Available version' --column=Architecture \
+        --width=1050 --height=500 --grid-lines=horizontal --search-column=3 --ok-label=Close "${rows[@]}" >/dev/null
+}
+myrlyn() {
+    if command -v myrlyn-sudo >/dev/null; then myrlyn-sudo 9>&- >/dev/null 2>&1 & disown; else error 'Myrlyn is not installed.'; fi
+}
+system_update() {
+    local action cmd=update
+    # Tumbleweed og Slowroll nyttar dist-upgrade; Leap nyttar update.
+    local ID='' NAME='' VERSION_ID=''
+    source /etc/os-release
+    case "${ID,,} ${NAME,,}" in *tumbleweed*|*slowroll*) cmd=dup;; esac
+    action=$(menu 'System update' "Update with zypper $cmd" 'Open Myrlyn' 'Back') || return
+    case $action in
+        "Update with zypper $cmd")
+            if ask 'Verify installed packages before updating?'; then transaction 'Verify installed packages' verify || return; fi
+            admin 'Refresh repositories' refresh || return
+            transaction 'System update' "$cmd";;
+        'Open Myrlyn') myrlyn;;
+    esac
+}
+show_logs() {
+    local file
+    file=$(q --file --title='Transaction logs' --filename="$logdir/" --file-filter='Log files | *.log') || return
+    [[ -f $file && -r $file ]] || return
+    show 'Transaction log' "$file"
+}
+# Eige arbeidsområde for kvar funksjon, med lås mot parallelle operasjonar.
+if [[ ${1:-} == --action ]]; then
+    exec 9>"$logdir/gui-action.lock" || exit 1
+    flock -n 9 || { info 'Another action is already open. Finish it first.'; exit 1; }
+    case ${2:-} in
+        update) system_update;;
+        search) search_packages;;
+        install) package_entry Install;;
+        rpm) install_rpm;;
+        remove) package_entry Remove;;
+        verify) transaction 'Verify installed packages' verify;;
+        refresh) admin 'Refresh repositories' refresh;;
+        repos) repositories;;
+        updates) available_updates;;
+        locks) manage_locks;;
+        logs) show_logs;;
+        myrlyn) myrlyn;;
+        *) exit 2;;
+    esac
+    exit 0
+fi
+export ZYPPER_GUI_SCRIPT=$(realpath -- "$0")
+# Hovudvindauget står ope medan knappane startar funksjonane.
+yad \
+    --name=zypper-gui \
+    --class=zypper-gui \
+    --center \
+    --window-icon=zypper-gui \
+    '--title=Zypper GUI 0.1.5' \
+    --form \
+    --columns=3 \
+    '--text=<span size="xx-large" weight="bold">Zypper GUI</span>
+Package &amp; repository management' \
+    --width=760 \
+    --height=320 \
+    '--button=Quit!application-exit:0' \
+    '--field=System update!system-software-update!System update:FBTN' \
+    '--field=Install local RPM!package-x-generic!Install local RPM:FBTN' \
+    '--field=Repositories!folder!Repositories:FBTN' \
+    '--field=Package locks!object-locked!Package locks:FBTN' \
+    '--field=Search packages!system-search!Search packages:FBTN' \
+    '--field=Remove package!list-remove!Remove package:FBTN' \
+    '--field=Refresh repositories!view-refresh!Refresh repositories:FBTN' \
+    '--field=Transaction logs!text-x-generic!Transaction logs:FBTN' \
+    '--field=Install package!list-add!Install package:FBTN' \
+    '--field=Verify packages!emblem-default!Verify packages:FBTN' \
+    '--field=Available updates!folder-download!Available updates:FBTN' \
+    '--field=Open Myrlyn!system-software-install!Open Myrlyn:FBTN' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action update'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action rpm'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action repos'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action locks'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action search'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action remove'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action refresh'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action logs'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action install'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action verify'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action updates'"'"'' \
+    'bash -c '"'"'exec bash "$ZYPPER_GUI_SCRIPT" --action myrlyn'"'"'' >/dev/null

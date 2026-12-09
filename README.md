@@ -1,2 +1,39 @@
-# zypper-gui
-Zypper GUI is a lightweight graphical frontend for the Zypper package manager, written in Bash using YAD. Features include: * System updates * Package search, installation and removal * Local RPM installation * Repository management * Package lock management * Package verification * Available updates * Transaction logs * Myrlyn integration
+# Zypper GUI
+
+A lightweight graphical frontend for the openSUSE
+Zypper package manager, written in Bash using YAD.
+
+## Features
+
+- System updates
+- Package search
+- Package installation and removal
+- Local RPM installation
+- Package verification
+- Repository management
+- Package lock management
+- Available updates
+- Transaction logs
+- Optional Myrlyn integration
+
+## Supported distributions
+
+- openSUSE Tumbleweed
+- openSUSE Slowroll
+- openSUSE Leap
+
+## Installation
+
+sudo zypper install zypper-gui
+
+## Usage
+
+Launch Zypper GUI from the application menu or run:
+
+    zypper-gui
+
+Administrative operations use Polkit authentication.
+
+## License
+
+GPL-3.0-or-later

@@ -1,0 +1,14 @@
+[Desktop Entry]
+Name=Zypper GUI
+GenericName=Package Manager
+GenericName[nn]=Pakkebehandlar
+Comment=Manage packages and repositories on openSUSE
+Comment[nn]=Handter pakkar og pakkebrønnar i openSUSE
+Exec=zypper-gui
+Icon=zypper-gui
+Terminal=false
+Type=Application
+Categories=Settings;PackageManager;
+Keywords=zypper;rpm;packages;repositories;update;
+StartupNotify=true
+StartupWMClass=zypper-gui
