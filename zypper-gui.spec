@@ -1,5 +1,5 @@
 Name:           zypper-gui
-Version:        0.1.5
+Version:        0.1.6
 Release:        0
 Summary:        Lightweight graphical frontend for Zypper
 License:        GPL-3.0-or-later
@@ -12,6 +12,8 @@ Source4:        LICENSE
 BuildArch:      noarch
 
 BuildRequires:  desktop-file-utils
+BuildRequires:  hicolor-icon-theme
+Requires:       hicolor-icon-theme
 Requires:       bash
 Requires:       yad
 Requires:       zypper
