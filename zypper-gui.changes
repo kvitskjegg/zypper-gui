@@ -1,0 +1,39 @@
+-------------------------------------------------------------------
+Thu Dec 10 11:47:42 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Version 1.0.0: First major stable release. Integrated transaction preview and confirmation, improved package search and interactive system updates.
+
+-------------------------------------------------------------------
+Thu Dec 10 11:39:30 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Version 0.1.9: Improve package installation and removal with case-insensitive search, package selection and installed package filtering.
+
+-------------------------------------------------------------------
+Thu Dec 10 11:28:46 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Version 0.1.8: Automatically close the terminal after system updates and display the actual Zypper exit status.
+
+-------------------------------------------------------------------
+Wed Dec  9 19:01:13 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Version 0.1.7: Add interactive system upgrades using Konsole and update actions directly from the available updates preview.
+
+-------------------------------------------------------------------
+Wed Dec  9 18:43:28 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Restore missing hicolor-icon-theme dependencies
+
+-------------------------------------------------------------------
+Wed Dec  9 18:37:17 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Version 0.1.6: Use distribution-specific dry-run for available updates.
+
+-------------------------------------------------------------------
+Wed Dec  9 15:50:00 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Add missing hicolor-icon-theme dependency
+
+-------------------------------------------------------------------
+Wed Dec  9 15:46:34 UTC 2026 - bjarte kaldestad <bjarte.kaldestad@gmail.com>
+
+- Initial release of Zypper GUI 0.1.5

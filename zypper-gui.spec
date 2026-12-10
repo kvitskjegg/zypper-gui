@@ -1,5 +1,5 @@
 Name:           zypper-gui
-Version:        0.1.6
+Version:        1.0.0
 Release:        0
 Summary:        Lightweight graphical frontend for Zypper
 License:        GPL-3.0-or-later
@@ -23,6 +23,7 @@ Requires:       coreutils
 Requires:       gawk
 Requires:       sed
 Requires:       diffutils
+Recommends:     konsole
 Suggests:       myrlyn
 
 %description

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Zypper GUI 0.1.7-yad – Bash og YAD
+# Zypper GUI 1.0.0-yad – Bash og YAD
 export LC_ALL=C.UTF-8
 umask 077
 APP='Zypper GUI'
@@ -71,9 +71,32 @@ readonly_cmd() {
 transaction() {
     local title=$1 cmd=$2 rc; shift 2
     run "Preview: $title" "$work/preview" pkexec "$Z" --no-refresh --non-interactive "$cmd" --dry-run "$@"; rc=$?
-    show "Preview: $title (exit status $rc)" "$work/preview"
-    if (( rc != 0 )); then error 'Preview failed. No transaction was started. Use Myrlyn to resolve conflicts.'; return 1; fi
-    ask "$(printf 'Apply the package changes shown in the preview?\n\n%s' "$title")" || return 1
+    if (( rc != 0 )); then
+        show "Preview: $title (exit status $rc)" "$work/preview"
+        error 'Preview failed. No transaction was started. Use Myrlyn to resolve conflicts.'
+        return 1
+    fi
+    local label icon choice
+    case $cmd in
+        install)
+            label='Install package'; icon=list-add
+            if [[ $title == 'Install '*\ local\ RPM\ package* ]]; then
+                label='Install RPM'; icon=package-x-generic
+            fi;;
+        remove) label='Remove package'; icon=list-remove;;
+        verify) label='Apply changes'; icon=emblem-default;;
+        *) label='Apply changes'; icon=emblem-default;;
+    esac
+    # Berre eit eksplisitt klikk på handlingsknappen godkjenner transaksjonen.
+    yad --name=zypper-gui --class=zypper-gui --center --on-top \
+        --window-icon=zypper-gui --no-markup --text-info \
+        --title="Preview: $title (exit status $rc)" \
+        --filename="$work/preview" --width=900 --height=500 \
+        --fontname='Monospace 10' \
+        --button='Cancel!window-close:1' \
+        --button="$label!$icon:10" >/dev/null
+    choice=$?
+    (( choice == 10 )) || return 1
     # Solver kan rekna ut transaksjonen på nytt; ikkje oppdater metadata mellom stega.
     local log
     log=$(mktemp "$logdir/$(date +%Y%m%d-%H%M%S)-XXXXXX.log") || return 1
@@ -81,11 +104,55 @@ transaction() {
     show "$title – exit status $rc" "$log"
     return "$rc"
 }
+# Søk først, slik at eksakt pakkenamn vert henta frå Zypper.
 package_entry() {
-    local action=$1 pkg
-    pkg=$(q --entry --title="$action package" --text='Enter an exact package name:' --width=500) || return
-    [[ $pkg =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+:-]*$ ]] || { error 'Invalid package name.'; return; }
-    case $action in Install) transaction "Install $pkg" install -- "$pkg";; Remove) transaction "Remove $pkg" remove -- "$pkg";; esac
+    local action=$1 term selected rc cmd label icon prompt
+    local -a rows filter=()
+    case $action in
+        Install) cmd=install; label='Install selected'; icon=list-add; prompt='Search for a package to install:';;
+        Remove) cmd=remove; label='Remove selected'; icon=list-remove; prompt='Search installed packages to remove:'; filter=(--installed-only);;
+        *) return 1;;
+    esac
+    while true; do
+        term=$(q --entry --title="$action package" --text="$prompt" --width=550) || return
+        [[ -n ${term//[[:space:]]/} ]] || continue
+        run 'Searching packages' "$work/package-search" "$Z" --no-refresh search -s "${filter[@]}" -- "$term"; rc=$?
+        if (( rc != 0 )); then show 'Search results' "$work/package-search"; continue; fi
+        mapfile -d '' -t rows < <(package_rows "$work/package-search" "$action")
+        if ((${#rows[@]} == 0)); then info 'No matching packages found.'; continue; fi
+        while true; do
+            selected=$(yad --name=zypper-gui --class=zypper-gui --center --on-top \
+                --window-icon=zypper-gui --no-markup --list --title="$action package" \
+                --text="Select a package. The selected name will be used for $cmd." \
+                --column=Status --column=Package --column=Type --column=Version \
+                --column=Architecture --column=Repository --print-column=2 --separator='' \
+                --width=1100 --height=500 --search-column=2 --grid-lines=horizontal \
+                --button='Package info!dialog-information:10' \
+                --button="$label!$icon:0" --button='New search!system-search:11' \
+                --button='Cancel!window-close:1' "${rows[@]}"); rc=$?
+            case $rc in
+                11) break;;
+                0|10) ;;
+                *) return;;
+            esac
+            [[ $selected =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+:-]*$ ]] || { info 'Select a package first.'; continue; }
+            if (( rc == 10 )); then
+                readonly_cmd "Information: $selected" info -- "$selected"
+            else
+                transaction "$action $selected" "$cmd" -- "$selected"
+                return
+            fi
+        done
+    done
+}
+# Del tabellhandsaminga med det vanlege pakkesøket.
+package_rows() {
+    awk -F'|' -v action="${2:-}" 'NF>=6 {
+        for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i)
+        if($3!="package")next
+        if(action=="Remove" && $1!~/^i/)next
+        for(i=1;i<=6;i++)printf "%s%c",$i,0
+    }' "$1"
 }
 # Installer ei lokal RPM-fil med same førehandsvising som andre pakkar.
 install_rpm() {
@@ -111,7 +178,7 @@ search_packages() {
         run 'Searching packages' "$work/search" "$Z" --no-refresh search -s "${filter[@]}" -- "$term"; rc=$?
         if (( rc != 0 )); then show 'Search results' "$work/search"; continue; fi
         # Status, namn, type, versjon, arkitektur og pakkebrønn frå zypper-tabellen.
-        mapfile -d '' -t rows < <(awk -F'|' 'NF>=6 {for(i=1;i<=NF;i++)gsub(/^[ \t]+|[ \t]+$/,"",$i); if($3=="package") for(i=1;i<=6;i++)printf "%s%c",$i,0}' "$work/search")
+        mapfile -d '' -t rows < <(package_rows "$work/search")
         if ((${#rows[@]} == 0)); then info 'No binary packages found.'; continue; fi
         selected=$(q --list --title='Search results' --text='Select a package for more actions:' --column=Status --column=Package --column=Type --column=Version --column=Architecture --column=Repository --print-column=2 --width=1100 --height=500 --search-column=2 --grid-lines=horizontal "${rows[@]}") || continue
         [[ $selected =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.+:-]*$ ]] || continue
@@ -255,9 +322,25 @@ interactive_update() {
         error 'Konsole is required for interactive updates. Install konsole or use Myrlyn.'
         return 1
     }
-    # Vent til terminalen vert lukka, slik at GUI-låsen vert halden.
-    # Ingen --non-interactive eller automatisk svar på spørsmål.
-    konsole --nofork --hold -e /usr/bin/pkexec "$Z" "$cmd"
+    # Vent på terminalen og les Zypper sin faktiske sluttstatus.
+    local status_file="$work/update-status" rc
+    rm -f -- "$status_file"
+    konsole --nofork -e /bin/bash -c '
+        /usr/bin/pkexec "$1" "$2"
+        rc=$?
+        printf "%s\n" "$rc" > "$3"
+        exit "$rc"
+    ' zypper-gui "$Z" "$cmd" "$status_file"
+    if ! IFS= read -r rc < "$status_file" || [[ ! $rc =~ ^[0-9]+$ ]]; then
+        error 'Terminal closed or interrupted. Update result is unknown. Check /var/log/zypp/history.'
+        return 1
+    fi
+    case $rc in
+        0) info 'Zypper finished successfully (exit status 0).';;
+        126) info 'Authentication was cancelled.';;
+        *) error "Zypper finished with exit status $rc. Check /var/log/zypp/history for details.";;
+    esac
+    return "$rc"
 }
 available_updates() {
     local cmd rc choice label
@@ -332,7 +415,7 @@ yad \
     --class=zypper-gui \
     --center \
     --window-icon=zypper-gui \
-    '--title=Zypper GUI 0.1.7' \
+    '--title=Zypper GUI 1.0.0' \
     --form \
     --columns=3 \
     '--text=<span size="xx-large" weight="bold">Zypper GUI</span>
