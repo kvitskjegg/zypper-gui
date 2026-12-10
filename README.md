@@ -3,6 +3,9 @@
 A lightweight graphical frontend for the openSUSE
 Zypper package manager, written in Bash using YAD.
 
+<img width="810" height="405" alt="zypper-gui" src="https://github.com/user-attachments/assets/21b0e8c0-9c31-4aae-8c76-24e853c25d28" />
+
+
 ## Features
 
 - System updates
