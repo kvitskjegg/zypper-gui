@@ -1,0 +1,12 @@
+export global Theme {
+    in-out property <int> index: 0;
+    out property <color> success: index == 2 ? #246237 : #91c99b;
+    out property <color> background: index == 3 ? #080808 : index == 2 ? #f3f5f7 : index == 1 ? #1b1723 : #181d1b;
+    out property <color> sidebar: index == 3 ? #101010 : index == 2 ? #e6eaf0 : index == 1 ? #241e30 : #1d2521;
+    out property <color> surface: index == 3 ? #181818 : index == 2 ? #ffffff : index == 1 ? #30283d : #222b26;
+    out property <color> border: index == 3 ? #303030 : index == 2 ? #c4cdd5 : index == 1 ? #514363 : #34453b;
+    out property <color> accent: index == 3 ? #a78bfa : index == 2 ? #235e38 : index == 1 ? #c0a5ff : #b8f477;
+    out property <color> foreground: index == 3 ? #eeeeee : index == 2 ? #202a30 : #e4ede7;
+    out property <color> muted: index == 3 ? #aaaaaa : index == 2 ? #53636e : #a6b4ac;
+    out property <color> active: index == 3 ? #282036 : index == 2 ? #d2e6d8 : index == 1 ? #423258 : #304536;
+}

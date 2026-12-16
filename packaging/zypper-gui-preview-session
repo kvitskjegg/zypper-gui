@@ -1,0 +1,67 @@
+#!/usr/bin/python3 -I
+"""Root-owned, opt-in preview session. No shell, no install transactions."""
+import os
+import select
+import subprocess
+import sys
+import time
+import re
+
+IDLE = 300
+
+def command(parts):
+    if parts == ['history']:
+        return ['/usr/bin/tail', '-n', '1000', '/var/log/zypp/history']
+    if not parts or parts[0] != 'preview':
+        raise ValueError('Unsupported request')
+    args = parts[1:]
+    if args in (['dup'], ['update'], ['verify']):
+        pass
+    elif len(args) == 3 and args[0] in ('install', 'remove') and args[1] == '--':
+        target = args[2]
+        if args[0] == 'install' and target.startswith('/') and target.endswith('.rpm'):
+            if not os.path.isfile(target):
+                raise ValueError('RPM file unavailable')
+        elif not re.fullmatch(r'[A-Za-z0-9_.+][A-Za-z0-9_.+-]*', target):
+            raise ValueError('Invalid package name')
+    else:
+        raise ValueError('Unsupported preview')
+    return ['/usr/bin/zypper', '--non-interactive', args[0], '--dry-run', *args[1:]]
+
+def main():
+    if os.geteuid() != 0 or not os.environ.get('PKEXEC_UID'):
+        return 1
+    os.chdir('/')
+    os.umask(0o077)
+    print('READY', flush=True)
+    # Unbuffered reads prevent select from missing a buffered request.
+    buf = b''
+    deadline = time.monotonic() + IDLE
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([0], [], [], remaining)[0]:
+            return 0
+        chunk = os.read(0, 4096)
+        if not chunk:
+            return 0
+        buf += chunk
+        if len(buf) > 65536:
+            return 1
+        while b'\n' in buf:
+            line, buf = buf.split(b'\n', 1)
+            if line == b'QUIT':
+                return 0
+            try:
+                parts = [bytes.fromhex(p.decode('ascii')).decode('utf-8') for p in line.split(b' ')]
+                cmd = command(parts)
+                result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={'PATH':'/usr/bin:/bin', 'LC_ALL':'C.UTF-8', 'HOME':'/root'}, timeout=600)
+                rc, out, err = result.returncode, result.stdout, result.stderr
+            except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+                rc, out, err = 125, b'', str(e).encode('utf-8')
+            # Length-framed bytes; do not interpret terminal output as protocol.
+            sys.stdout.buffer.write(f'{rc} {len(out)} {len(err)}\n'.encode() + out + err)
+            sys.stdout.buffer.flush()
+            deadline = time.monotonic() + IDLE
+
+if __name__ == '__main__':
+    sys.exit(main())

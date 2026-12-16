@@ -1,0 +1,698 @@
+#!/usr/bin/python3 -I
+"""Root-owned, opt-in preview and experimental transaction session. No shell."""
+import os
+import pty
+import termios
+import errno
+import signal
+import fcntl
+import select
+import subprocess
+import sys
+import time
+import tempfile
+import re
+import hashlib
+import pwd
+import stat
+from contextlib import contextmanager
+import xml.etree.ElementTree as ET
+
+IDLE = 300
+STOPPED = -1000  # Protocol-only result, not a subprocess exit status.
+ENV = {'PATH':'/usr/bin:/bin', 'LC_ALL':'C.UTF-8', 'HOME':'/root'}
+BASE = ['/usr/bin/zypper', '--non-interactive', '--no-refresh']
+
+def alias(s):
+    return bool(re.fullmatch(r'[A-Za-z0-9_.+][A-Za-z0-9_.+:@-]{0,254}', s)) and not s.isdecimal()
+
+def admin_command(args):
+    if len(args) == 3 and args[:2] == ['addlock', '--'] and re.fullmatch(r'[A-Za-z0-9_.+][A-Za-z0-9_.+-]{0,254}', args[2]):
+        return BASE + args
+    if len(args) == 4 and args[:2] == ['removelock', '--'] and re.fullmatch(r'[1-9][0-9]{0,9}', args[2]):
+        # Recheck the entire selected row under root immediately before removal.
+        expected = args[3].strip()
+        if expected.split('|', 1)[0].strip() != args[2]:
+            raise ValueError('Invalid lock snapshot')
+        result = subprocess.run(BASE + ['locks'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, umask=0o022, timeout=30)
+        if result.returncode or expected not in [line.strip() for line in result.stdout.decode('utf-8', errors='replace').splitlines()]:
+            raise ValueError('Lock list changed. Refresh before removing a lock.')
+        return BASE + args[:3]
+    if len(args) == 3 and args[:2] == ['removerepo', '--'] and alias(args[2]):
+        return BASE + args
+    if len(args) == 4 and args[0] == 'modifyrepo' and args[1] in ('--enable', '--disable') and args[2] == '--' and alias(args[3]):
+        return BASE + args
+    if len(args) == 5 and args[:2] == ['modifyrepo', '--priority'] and re.fullmatch(r'[1-9][0-9]{0,9}', args[2]) and int(args[2]) <= 4294967295 and args[3] == '--' and alias(args[4]):
+        return BASE + args
+    if len(args) == 4 and args[:2] == ['addrepo', '--'] and alias(args[3]):
+        from urllib.parse import urlsplit
+        url = args[2]
+        if len(url) <= 4096 and not any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+            parsed = urlsplit(url)
+            if parsed.scheme in ('http', 'https') and parsed.hostname and not parsed.username and not parsed.password:
+                return BASE + args
+    raise ValueError('Unsupported administrative request')
+
+
+def update_verb(release):
+    distro = next((line[3:].strip().strip("\"'") for line in release.splitlines() if line.startswith('ID=')), '')
+    return {'opensuse-tumbleweed': 'dup', 'opensuse-slowroll': 'dup', 'opensuse-leap': 'up'}.get(distro)
+
+
+def system_update_verb():
+    with open('/etc/os-release', encoding='utf-8') as release:
+        return update_verb(release.read())
+
+
+def require_update_verb(verb):
+    if verb != system_update_verb():
+        raise ValueError('Update command does not match the installed distribution')
+
+
+def command(parts):
+    if parts == ['history']:
+        return ['/usr/bin/tail', '-n', '1000', '/var/log/zypp/history']
+    if parts and parts[0] == 'admin':
+        return admin_command(parts[1:])
+    if not parts or parts[0] != 'preview':
+        raise ValueError('Unsupported request')
+    args = parts[1:]
+    if args in (['dup'], ['up'], ['update']):
+        require_update_verb(args[0])
+    elif args == ['verify']:
+        pass
+    elif len(args) == 3 and args[0] in ('install', 'remove') and args[1] == '--':
+        target = args[2]
+        if args[0] == 'install' and target.startswith('/') and target.endswith('.rpm'):
+            if not os.path.isfile(target):
+                raise ValueError('RPM file unavailable')
+        elif not re.fullmatch(r'[A-Za-z0-9_.+][A-Za-z0-9_.+-]*', target):
+            raise ValueError('Invalid package name')
+    elif len(args) == 4 and args[:3] == ['install', '--force', '--'] and package_target(args[3]):
+        pass
+    else:
+        raise ValueError('Unsupported preview')
+    return ['/usr/bin/zypper', '--non-interactive', args[0], '--dry-run', *args[1:]]
+
+# The lab temporarily owns this authenticated session. No general-purpose root shell,
+# arbitrary command arguments, refresh or automatic trust is permitted.
+def package_target(target):
+    return bool(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]{0,254}', target))
+
+
+def local_rpm(target):
+    # Only absolute, canonical regular RPM files; never a URL or option.
+    return (target.startswith('/') and target.endswith('.rpm') and
+            len(target) <= 4096 and not any(ord(c) < 32 or ord(c) == 127 for c in target)
+            and os.path.realpath(target) == target and os.path.isfile(target))
+
+
+def lab_command(parts):
+    if len(parts) == 2 and parts[0] == 'lab' and parts[1] in ('dup', 'up', 'update', 'verify'):
+        if parts[1] != 'verify':
+            require_update_verb(parts[1])
+        args = [parts[1], '--dry-run']
+    elif len(parts) == 3 and parts[0] == 'lab':
+        mode, target = parts[1:]
+        if mode in ('install', 'remove', 'reinstall') and package_target(target):
+            args = ['remove' if mode == 'remove' else 'install', '--dry-run']
+            if mode == 'reinstall':
+                args.append('--force')
+            args.extend(['--', target])
+        elif mode == 'rpm' and local_rpm(target):
+            args = ['install', '--dry-run', '--', target]
+        else:
+            raise ValueError('Invalid interactive preview target')
+    else:
+        raise ValueError('Unsupported interactive preview')
+    return ['/usr/bin/zypper', '--xmlout', '--no-refresh', *args]
+
+
+def transaction_command(parts):
+    if parts in (['transaction', 'dup'], ['transaction', 'up']):
+        require_update_verb(parts[1])
+        return ['/usr/bin/zypper', '--xmlout', '--no-refresh', parts[1]]
+    if parts == ['transaction', 'verify']:
+        return ['/usr/bin/zypper', '--xmlout', '--no-refresh', 'verify']
+    if len(parts) != 3 or parts[0] != 'transaction' or parts[1] not in ('install', 'remove', 'reinstall') or not package_target(parts[2]):
+        raise ValueError('Unsupported experimental transaction')
+    mode, target = parts[1:]
+    args = ['remove' if mode == 'remove' else 'install']
+    if mode == 'reinstall':
+        args.append('--force')
+    return ['/usr/bin/zypper', '--xmlout', '--no-refresh', *args, '--', target]
+
+
+# The source is opened as the authenticated desktop user, never as root.
+# The privileged process only consumes a bounded, private, immutable-to-user copy.
+MAX_RPM_BYTES = 2 * 1024**3
+COPY_RPM = r"""
+import os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+with os.fdopen(fd, 'rb') as source:
+    if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
+        raise ValueError('Not a regular file')
+    limit = int(sys.argv[2])
+    total = 0
+    while True:
+        block = source.read(1024 * 1024)
+        if not block:
+            break
+        total += len(block)
+        if total > limit:
+            raise ValueError('RPM exceeds staging limit')
+        sys.stdout.buffer.write(block)
+"""
+
+
+def verified_signature(output, rc):
+    upper = output.upper()
+    return (rc == 0 and not any(x in upper for x in ('NOKEY', 'NOTTRUSTED', 'NOT OK', 'BAD SIGNATURE'))
+            and any('SIGNATURE' in line and line.rstrip().endswith(': OK') for line in upper.splitlines()))
+
+
+@contextmanager
+def stage_local_rpm(target, uid, directory='/var/tmp'):
+    path, sep, expected = target.rpartition('\n')
+    if not sep or not re.fullmatch(r'[0-9a-f]{64}', expected) or not path.startswith('/') or not path.endswith('.rpm') or len(path) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in path):
+        raise ValueError('Invalid local RPM path or SHA-256')
+    if uid <= 0:
+        raise ValueError('Local RPM staging requires an authenticated non-root user')
+    account = pwd.getpwuid(uid)
+    with tempfile.TemporaryDirectory(prefix='zypper-gui-rpm-', dir=directory) as private:
+        staged = os.path.join(private, 'package.rpm')
+        with open(staged, 'xb') as output:
+            result = subprocess.run([sys.executable, '-I', '-c', COPY_RPM, path, str(MAX_RPM_BYTES)], stdin=subprocess.DEVNULL,
+                stdout=output, stderr=subprocess.DEVNULL, env=ENV, user=uid, group=account.pw_gid,
+                extra_groups=os.getgrouplist(account.pw_name, account.pw_gid), umask=0o077, timeout=120)
+        if result.returncode != 0:
+            raise ValueError('Could not read local RPM as the desktop user (regular files only, maximum 2 GiB)')
+        os.chmod(staged, 0o400)
+        with open(staged, 'rb') as source:
+            digest = hashlib.sha256()
+            for block in iter(lambda: source.read(1024 * 1024), b''):
+                digest.update(block)
+            actual = digest.hexdigest()
+        if actual != expected:
+            raise ValueError('RPM changed since inspection. Choose the file again.')
+        check = subprocess.run(['/usr/bin/rpm', '-Kv', '--', staged], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=60)
+        if not verified_signature((check.stdout + check.stderr).decode('utf-8', 'replace'), check.returncode):
+            raise ValueError('Local RPM lacks a verified trusted signature. GUI installation refused; review separately in Konsole.')
+        query = subprocess.run(['/usr/bin/rpm', '-qp', '--queryformat', '%{NAME}\n%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n', '--', staged],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=30)
+        fields = query.stdout.decode('utf-8', 'replace').splitlines()
+        if query.returncode or len(fields) != 2 or not package_target(fields[0]) or not re.fullmatch(r'[A-Za-z0-9_.+~^:-]{1,512}', fields[1]):
+            raise ValueError('Invalid staged RPM metadata')
+        yield staged, actual, fields[0], fields[1]
+
+
+def local_rpm_transaction(target, uid, output=None, log_created=None):
+    if output is None:
+        output = sys.stdout.buffer
+    with stage_local_rpm(target, uid) as (staged, digest, name, version):
+        cmd = ['/usr/bin/zypper', '--xmlout', '--no-refresh', 'install', '--', staged]
+        rc = transaction_lab(cmd, output=output, log_created=log_created, staged_info=f'{name} {version}; SHA-256 {digest}; trusted signature verified')
+        if rc == 0:
+            try:
+                result = subprocess.run(['/usr/bin/rpm', '-q', '--queryformat', '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n', '--', name],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=30)
+                matched = result.returncode == 0 and version in result.stdout.decode('utf-8', 'replace').splitlines()
+                status = 'Exact staged RPM version present in RPM database.' if matched else 'Exact staged RPM version not confirmed; check Package history.'
+            except (OSError, subprocess.TimeoutExpired):
+                status = 'Installed version check failed; check Package history.'
+            try:
+                output.write(f'CHECK {status}\n'.encode()); output.flush()
+            except (OSError, ValueError):
+                return 125
+        return rc
+
+
+def license_text(message):
+    intro, sep, body = message.partition('\n\n')
+    return bool(sep and intro.startswith("In order to install '") and intro.endswith('following license agreement:') and body.strip())
+
+
+def prompt_answers(node, last_message=''):
+    kind = node.get('id')
+    values = {o.get('value', '') for o in node.findall('option')}
+    if kind == '0':
+        return values & {'y', 'n'}
+    if kind == '1':
+        return {v for v in values if re.fullmatch(r'[1-9][0-9]{0,4}', v) or v in ('s', 'r', 'c', 'd')}
+    if kind == '10':
+        return values & ({'y', 'n'} if license_text(last_message) else {'n'})
+    return set()  # Never send a trust answer or an unknown prompt answer.
+
+
+# Upstream prompt IDs: output/prompt.h; ARI replies: utils/prompt.cc.
+# Only expose Abort/Retry, never Ignore, signature trust or conflict overrides.
+def transaction_answers(node, last_message='', committed=False):
+    kind = node.get('id')
+    values = {o.get('value', '') for o in node.findall('option')}
+    if kind in ('4', '5', '6', '7', '8', '21'):
+        return values & {'a', 'r'}
+    if kind in ('11', '13', '15', '16', '17', '24'):
+        return values & {'n'}
+    if kind == '14':
+        return values & {'r'}
+    if kind == '18':
+        return values & {'discard'}
+    allowed = prompt_answers(node, last_message)
+    if committed:
+        return allowed & ({'n'} if kind in ('0', '10') else {'c'} if kind == '1' else set())
+    return allowed
+
+
+def disconnect_answer(kind, allowed):
+    negative = ('a' if kind in ('4', '5', '6', '7', '8', '21') else
+                'r' if kind == '14' else 'discard' if kind == '18' else 'c' if kind == '1' else
+                'n' if kind in ('0', '10', '11', '13', '15', '16', '17', '24') else None)
+    return negative if negative in allowed else None
+
+
+def interactive_lab(cmd, initial=b'', input_fd=0, output=None):
+    if output is None:
+        output = sys.stdout.buffer
+    master, slave = pty.openpty()
+    try:
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        def attach_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        child = subprocess.Popen(cmd, stdin=slave, stdout=slave, env=ENV, umask=0o022, preexec_fn=attach_terminal)
+    except BaseException:
+        os.close(master)
+        raise
+    finally:
+        os.close(slave)
+    parser = ET.XMLPullParser(events=('end',))
+    pending = None
+    last_message = ''
+    total = 0
+    buf = initial
+    deadline = time.monotonic() + IDLE
+    stop_attempted = False
+    try:
+        output.write(b'LAB9\n'); output.flush()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return 125
+            ready, _, _ = select.select([input_fd, master], [], [], remaining)
+            if not ready:
+                return 125
+            if master in ready:
+                try:
+                    data = os.read(master, 8192)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    data = b''  # Linux PTY slave closed.
+                if not data:
+                    return child.wait(timeout=10)
+                total += len(data)
+                if total > 16 * 1024 * 1024:
+                    return 125
+                parser.feed(data)
+                for _, node in parser.read_events():
+                    if node.tag == 'message':
+                        last_message = ''.join(node.itertext())
+                    if node.tag == 'prompt':
+                        if pending is not None:
+                            return 125
+                        pending = prompt_answers(node, last_message)
+                        last_message = ''
+                        node.clear()
+                output.write(f'DATA {len(data)}\n'.encode() + data); output.flush()
+                deadline = time.monotonic() + IDLE
+            if input_fd in ready:
+                data = os.read(input_fd, 4096)
+                if not data:
+                    return 125
+                buf += data
+            if len(buf) > 64:
+                return 125
+            while b'\n' in buf:
+                line, buf = buf.split(b'\n', 1)
+                if line == b'STOP':
+                    stop_attempted = True
+                    if buf:
+                        return 125
+                    # Only dry-runs use this protocol. Do not reuse the session
+                    # unless the child and its process group have stopped.
+                    try:
+                        os.killpg(child.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        child.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        return 125
+                    try:
+                        os.killpg(child.pid, 0)
+                    except ProcessLookupError:
+                        return STOPPED
+                    return 125
+                answer = line.decode('ascii')
+                if pending is None or answer not in pending:
+                    return 125
+                os.write(master, line + b'\n')
+                pending = None
+                deadline = time.monotonic() + IDLE
+    except (OSError, ValueError, ET.ParseError, subprocess.TimeoutExpired) as exc:
+        print(f"Interactive PTY preview stopped: {exc}", file=sys.stderr, flush=True)
+        return 125
+    finally:
+        os.close(master)
+        if child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+        if stop_attempted:
+            # The leader may have exited while descendants remain. Never
+            # restore the session on that path; clean up the group as well.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
+def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_info=None, log_created=None):
+    """Before commit: fail closed. After commit: never signal the RPM process.
+    If the client disappears, drain the PTY and log until Zypper exits.
+    Unknown post-commit prompts require operator intervention; never guess an answer.
+    """
+    if output is None:
+        output = sys.stdout.buffer
+    log = tempfile.NamedTemporaryFile(prefix='zypper-gui-transaction-', suffix='.log', dir=log_dir, delete=False)
+    if log_created is not None:
+        log_created(log.name)
+    master, slave = pty.openpty()
+    child = None
+    committed = False
+    connected = True
+    parser = ET.XMLPullParser(events=('end',))
+    pending = None
+    kind = None
+    warned_unresolved = False
+    last_message = ''
+    has_summary = False
+    buf = b''
+    total = 0
+    deadline = time.monotonic() + IDLE
+    def emit(data):
+        nonlocal connected
+        if connected:
+            try:
+                output.write(data); output.flush()
+            except (OSError, ValueError):
+                connected = False
+    def record(data):
+        # A full disk or excessive logging must not stop an approved transaction.
+        try:
+            if log.tell() < 64 * 1024 * 1024:
+                log.write(data); log.flush()
+        except OSError:
+            pass
+    def disconnected_prompt():
+        nonlocal pending, kind, warned_unresolved
+        if pending is None:
+            return
+        # Only explicitly negative choices for known prompts. Never accept a
+        # signature, license, file conflict or solver override automatically.
+        answer = disconnect_answer(kind, pending)
+        if answer is not None:
+            record(f'\nDisconnected: sending verified negative reply {answer} to prompt {kind}.\n'.encode())
+            os.write(master, answer.encode() + b'\n'); pending = None; kind = None
+        elif not warned_unresolved:
+            warned_unresolved = True
+            record(b'\nATTENTION: unresolved prompt after commit; administrator intervention required. Do not kill RPM.\n')
+    try:
+        attrs = termios.tcgetattr(slave)
+        attrs[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(slave, termios.TCSANOW, attrs)
+        def attach_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=ENV, umask=0o022, preexec_fn=attach_terminal)
+        os.close(slave); slave = -1
+        record(f'Zypper PID: {child.pid}\n'.encode())
+        emit(b'LAB9\n')
+        emit(f'LOG {log.name}\n'.encode())
+        if staged_info:
+            record(f'Staged RPM: {staged_info}\n'.encode())
+            emit(f'STAGED {staged_info}\n'.encode())
+        while True:
+            if not committed and (not connected or time.monotonic() >= deadline):
+                return 125
+            fds = [master] + ([input_fd] if connected else [])
+            ready, _, _ = select.select(fds, [], [], 1 if committed else max(0, deadline-time.monotonic()))
+            if master in ready:
+                try:
+                    data = os.read(master, 8192)
+                except OSError as exc:
+                    if exc.errno != errno.EIO:
+                        raise
+                    data = b''
+                if not data:
+                    rc = child.wait()
+                    record(f'\nExit status: {rc}\n'.encode())
+                    return rc if connected else 125
+                record(data)
+                total += len(data)
+                if not committed and total > 16 * 1024 * 1024:
+                    return 125
+                if parser is not None:
+                    try:
+                        parser.feed(data)
+                        for _, node in parser.read_events():
+                            if node.tag == 'message':
+                                last_message = ''.join(node.itertext())
+                            elif node.tag == 'install-summary':
+                                has_summary = any(n.tag == 'solvable' for n in node.iter())
+                                node.clear()
+                            elif node.tag == 'prompt':
+                                if pending is not None:
+                                    raise ValueError('Overlapping prompts')
+                                kind = node.get('id')
+                                warned_unresolved = False
+                                if kind == '1':
+                                    has_summary = False  # Solver decisions invalidate the previous plan.
+                                pending = transaction_answers(node, last_message, committed)
+                                # Explicit final approval only after a nonempty plan.
+                                if kind == '0' and (committed or not has_summary):
+                                    pending.discard('y')
+                                last_message = ''
+                                node.clear()
+                    except (ET.ParseError, ValueError):
+                        if not committed:
+                            return 125
+                        parser = None
+                        connected = False
+                        record(b'\nATTENTION: XML parsing failed after commit; continuing to drain without sending answers.\n')
+                emit(f'DATA {len(data)}\n'.encode() + data)
+                deadline = time.monotonic() + IDLE
+                if not connected and committed:
+                    disconnected_prompt()
+            if connected and input_fd in ready:
+                data = os.read(input_fd, 4096)
+                if not data:
+                    connected = False
+                    if committed:
+                        disconnected_prompt()
+                    continue
+                buf += data
+                if len(buf) > 64:
+                    if not committed:
+                        return 125
+                    connected = False; buf = b''; disconnected_prompt(); continue
+                while b'\n' in buf:
+                    line, buf = buf.split(b'\n', 1)
+                    if line == b'STOP':
+                        if committed:
+                            continue  # Never terminate after approval.
+                        if buf:
+                            return 125
+                        try:
+                            os.killpg(child.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            child.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            return 125
+                        try:
+                            os.killpg(child.pid, 0)
+                        except ProcessLookupError:
+                            return STOPPED
+                        return 125
+                    answer = line.decode('ascii', errors='replace')
+                    if pending is None or answer not in pending:
+                        if not committed:
+                            return 125
+                        connected = False; disconnected_prompt(); break
+                    if kind == '0' and answer == 'y':
+                        # Set the guard BEFORE writing the approval to Zypper.
+                        committed = True
+                        record(b'\nFINAL APPROVAL RECEIVED; termination disabled.\n')
+                    os.write(master, line + b'\n')
+                    pending = None; kind = None
+                    deadline = time.monotonic() + IDLE
+    except (OSError, ValueError) as exc:
+        record(f'\nSupervisor error: {exc}\n'.encode())
+        return 125
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        if child is not None and child.poll() is None:
+            if committed:
+                # Preserve the controlling PTY even if the protocol failed.
+                while child.poll() is None:
+                    try:
+                        if select.select([master], [], [], 1)[0]:
+                            data = os.read(master, 8192)
+                            if data:
+                                record(data)
+                    except OSError:
+                        time.sleep(1)
+                record(f'\nExit status: {child.wait()}\n'.encode())
+            else:
+                try:
+                    os.killpg(child.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.wait()
+        os.close(master)
+        log.close()
+
+
+def finish_lab(input_fd=0, output=None):
+    # An END/ACK boundary prevents a late Stop from becoming the next command.
+    # A single late STOP is harmless; anything else closes the session.
+    if output is None:
+        output = sys.stdout.buffer
+    deadline = time.monotonic() + 10
+    buf = b''
+    late_stop = False
+    while time.monotonic() < deadline:
+        if not select.select([input_fd], [], [], max(0, deadline-time.monotonic()))[0]:
+            return False
+        chunk = os.read(input_fd, 64)
+        if not chunk:
+            return False
+        buf += chunk
+        if len(buf) > 64:
+            return False
+        while b'\n' in buf:
+            line, buf = buf.split(b'\n', 1)
+            if line == b'STOP' and not late_stop:
+                late_stop = True
+            elif line == b'ACK' and not buf:
+                output.write(b'RESUMED\n'); output.flush()
+                return True
+            else:
+                return False
+    return False
+
+
+def read_session_log(path):
+    # Path is never supplied by the GUI; it is captured from mkstemp in this session.
+    if path is None:
+        raise ValueError('No transaction log in this administrator session')
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o077:
+            raise ValueError('Not a private root-owned transaction log')
+        limit = 512 * 1024
+        stream.seek(max(0, info.st_size - limit))
+        data = stream.read(limit)
+        return (b'[Showing last 512 KiB of log]\n' if info.st_size > limit else b'') + data
+
+
+def main():
+    if os.geteuid() != 0 or not os.environ.get('PKEXEC_UID'):
+        return 1
+    os.chdir('/')
+    os.umask(0o077)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    last_log = None
+    def remember_log(path):
+        nonlocal last_log
+        last_log = path
+    print('READY LAB9 2.0.0-beta.2', flush=True)
+    # Unbuffered reads prevent select from missing a buffered request.
+    buf = b''
+    deadline = time.monotonic() + IDLE
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([0], [], [], remaining)[0]:
+            return 0
+        chunk = os.read(0, 4096)
+        if not chunk:
+            return 0
+        buf += chunk
+        if len(buf) > 65536:
+            return 1
+        while b'\n' in buf:
+            line, buf = buf.split(b'\n', 1)
+            if line == b'QUIT':
+                return 0
+            try:
+                parts = [bytes.fromhex(p.decode('ascii')).decode('utf-8') for p in line.split(b' ')]
+                if parts and parts[0] in ('lab', 'transaction'):
+                    if buf:
+                        return 1  # No pipelined requests across protocol modes.
+                    if parts[0] == 'transaction':
+                        last_log = None
+                    if parts[:2] == ['transaction', 'rpm'] and len(parts) == 3:
+                        try:
+                            rc = local_rpm_transaction(parts[2], int(os.environ['PKEXEC_UID']), log_created=remember_log)
+                        except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
+                            message = ' '.join(str(exc).splitlines())[:1024]
+                            sys.stdout.buffer.write(f'ERROR {message}\n'.encode()); sys.stdout.buffer.flush()
+                            return 125
+                    else:
+                        rc = transaction_lab(transaction_command(parts), log_created=remember_log) if parts[0] == 'transaction' else interactive_lab(lab_command(parts))
+                    if rc == 125:
+                        return 125  # Abort/invalid input: discard authentication.
+                    sys.stdout.buffer.write(f'END {rc}\n'.encode())
+                    sys.stdout.buffer.flush()
+                    if not finish_lab():
+                        return 125
+                    deadline = time.monotonic() + IDLE
+                    break
+                if parts == ['last-log']:
+                    rc, out, err = 0, read_session_log(last_log), b''
+                else:
+                    cmd = command(parts)
+                    result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, umask=0o022 if cmd[0] == BASE[0] else 0o077, timeout=600)
+                    rc, out, err = result.returncode, result.stdout, result.stderr
+            except (ValueError, OSError, subprocess.TimeoutExpired) as e:
+                rc, out, err = 125, b'', str(e).encode('utf-8')
+            # Length-framed bytes; do not interpret terminal output as protocol.
+            sys.stdout.buffer.write(f'{rc} {len(out)} {len(err)}\n'.encode() + out + err)
+            sys.stdout.buffer.flush()
+            deadline = time.monotonic() + IDLE
+
+if __name__ == '__main__':
+    sys.exit(main())

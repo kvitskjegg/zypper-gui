@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Zypper GUI 2.0
+Comment=Graphical frontend for Zypper
+Exec=zypper-gui-slint
+Icon=io.github.bjarte_k.zypper_gui
+Terminal=false
+Categories=System;PackageManager;
+StartupWMClass=io.github.bjarte_k.zypper_gui

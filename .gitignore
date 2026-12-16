@@ -1,0 +1,17 @@
+
+# Rust build output
+/target/
+
+# Packaging output
+/rpm-sources/
+/vendor/
+*.rpm
+*.tar.gz
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Local environment
+.env
+*.log
