@@ -15,3 +15,7 @@ __pycache__/
 # Local environment
 .env
 *.log
+
+# Accidental local files
+/LC_ALL=C
+/cat
