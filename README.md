@@ -6,6 +6,20 @@ Zypper GUI is a graphical frontend for the openSUSE Zypper package manager, desi
 
 Part of the [Linux Desktop Tools](https://linuxdesktoptools.rf.gd) project.
 
+## Screenshots
+
+### System Overview
+
+![System Overview](https://raw.githubusercontent.com/kvitskjegg/zypper-gui/rust-slint/assets/overview.png)
+
+### Package Management
+
+![Package Management](https://raw.githubusercontent.com/kvitskjegg/zypper-gui/rust-slint/assets/packages.png)
+
+### Settings and Themes
+
+![Settings and Themes](https://raw.githubusercontent.com/kvitskjegg/zypper-gui/rust-slint/assets/settings.png)
+
 ## Download & Installation
 
 Two versions of Zypper GUI are currently available.
