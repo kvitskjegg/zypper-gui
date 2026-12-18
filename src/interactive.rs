@@ -115,6 +115,29 @@ fn simulate(tx: &Sender<Event>, rx: &Receiver<Reply>) -> Result<String,String> {
     }
     Ok("Simulation completed. No system changes made.".into())
 }
+// ZYPPER_EXIT_ZYPP_LOCKED: another process owns the package manager lock.
+pub const LOCKED_MESSAGE_PREFIX: &str = "Another process is using the package manager (Zypper exit status 7).";
+
+fn locked_message(real: bool, committed: bool, log_path: &str) -> String {
+    let guidance = "Wait for any active package operation to finish. Close other package managers (such as Myrlyn or Discover), then return and start the operation again.";
+    let outcome = if real && committed {
+        "The transaction was already approved. Check Package history and the transaction log before retrying; partial changes may exist."
+    } else if real {
+        "No package transaction was approved."
+    } else {
+        "No packages were installed or removed by this preview."
+    };
+    let details = if real && !log_path.is_empty() { format!("\n\nLog: {log_path}") } else { String::new() };
+    format!("{LOCKED_MESSAGE_PREFIX}\n\n{outcome}\n\n{guidance}{details}")
+}
+
+pub const NO_UPDATES_MESSAGE: &str = "Zypper found no updates or other package changes in the available repository data.";
+
+fn no_updates(verb: &str, code: i32, empty_plan: bool, stopped: bool, declined: bool, committed: bool) -> bool {
+    matches!(verb, "dup" | "up" | "update" | "live-dup" | "live-up")
+        && code == 0 && empty_plan && !stopped && !declined && !committed
+}
+
 fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> Result<String,String> {
     if !matches!(verb,"dup"|"up"|"update"|"verify"|"install"|"remove"|"reinstall"|"rpm"|"live-install"|"live-remove"|"live-reinstall"|"live-verify" | "live-rpm" | "live-dup" | "live-up") { return Err("Unsupported preview command".into()); }
     let real = verb.starts_with("live-");
@@ -170,7 +193,7 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
     let mut staged_info = String::new();
     let mut installed_check = String::new();
     let result = (|| -> Result<String,String> {
-        let mut plan_ready = false; let mut declined = false; let mut summary = String::new(); let mut fragment = String::new(); let mut context = String::new(); let mut message_xml = String::new(); let mut last_message = String::new(); let mut last = Instant::now();
+        let mut plan_ready = false; let mut empty_plan = false; let mut declined = false; let mut summary = String::new(); let mut fragment = String::new(); let mut context = String::new(); let mut message_xml = String::new(); let mut last_message = String::new(); let mut last = Instant::now();
         loop {
             match rx.try_recv() {
                 Ok(Reply::Stop) if !stop_requested && !committed => {
@@ -192,8 +215,13 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                 Ok(Ok(Frame::Check(info))) => { let _ = tx.send(Event::Log(info.clone())); installed_check = info; },
                 Ok(Ok(Frame::End(code))) => {
                     ended = true;
+                    if no_updates(verb, code, empty_plan && summary.is_empty() && fragment.is_empty() && message_xml.is_empty(), stop_requested, declined, committed) {
+                        let details = if real && !log_path.is_empty() { format!("\n\nLog: {log_path}") } else { String::new() };
+                        return Ok(format!("{NO_UPDATES_MESSAGE}\n\nNo packages were installed, updated or removed.{details}"));
+                    }
                     if real {
                         return if code == -1000 || stop_requested || (declined && !committed) { Err("Transaction cancelled by user before approval. Administrator session remains unlocked.".into()) }
+                        else if code == 7 { Err(locked_message(true, committed, &log_path)) }
                         else if code == 0 && committed && declined { Err(format!("Transaction ended after a declined question. Check Package history for partial changes. Log: {log_path}")) }
                         else if code == 0 && committed { Ok(format!("Zypper completed successfully (exit 0). Check Package history for actual changes. {installed_check} Log: {log_path}")) }
                         else if code == 0 { Ok(format!("Zypper completed without final transaction approval. No approved transaction was requested. {installed_check} Log: {log_path}")) }
@@ -202,6 +230,7 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                     return if code == -1000 { Err("Preview cancelled by user. Administrator session remains unlocked.".into()) }
                     else if stop_requested { Err("Preview cancelled by user (operation had already ended). Administrator session remains unlocked.".into()) }
                     else if declined { Err("Preview cancelled by user. Administrator session remains unlocked.".into()) }
+                    else if code == 7 { Err(locked_message(false, false, "")) }
                     else if code == 0 { Ok("Dry-run completed. No packages were installed or removed. Administrator session remains unlocked.".into()) }
                     else { Err(format!("Dry-run did not complete (exit status {code}). No real transaction was requested. See raw output or use Konsole.")) };
                 },
@@ -222,12 +251,15 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                     if stop_requested { let _ = tx.send(Event::Log(line.trim_end().to_owned())); continue; }
                     if fragment.is_empty() {
                         if message_xml.is_empty() && (!summary.is_empty() || line.contains("<install-summary")) {
+                            empty_plan = false;
                             summary.push_str(&line);
                             if summary.len() > LIMIT { return Err("Package summary too large. Use Konsole.".into()); }
                             let _ = tx.send(Event::Log(line.trim_end().to_owned()));
                             if summary.contains("</install-summary>") || summary.trim_end().ends_with("/>") && roxmltree::Document::parse(&summary).is_ok() {
                                 let (rows, size) = parse_summary(&summary)?;
                                 plan_ready = !rows.is_empty();
+                                // Only a parsed, explicitly zero-size empty plan is evidence of no updates.
+                                empty_plan = rows.is_empty() && size == "0 B";
                                 context.push_str(if real { "\nPlanned real package changes:\n" } else { "\nPlanned package changes (dry-run only):\n" });
                                 for (kind, name) in &rows { context.push_str(&format!("{kind}: {name}\n")); }
                                 context.push_str(&format!("Download: {size}\n"));
@@ -261,6 +293,7 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                         let prompt_doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
                         let prompt_context = if prompt_doc.root_element().attribute("id") == Some("10") { &last_message } else { &context };
                         let id = prompt_doc.root_element().attribute("id").unwrap_or("");
+                        empty_plan = false;
                         if id == "1" { plan_ready = false; }
                         let mut prompt = parse_prompt_mode(xml, prompt_context, false, real)?;
                         if verb == "live-rpm" && !staged_info.is_empty() { prompt.text = format!("Verified local RPM: {staged_info}\n\n{}", prompt.text); }
@@ -330,6 +363,42 @@ pub fn run(mode: String, target: String, tx: Sender<Event>, rx: Receiver<Reply>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn locked_messages_distinguish_preview_and_approval() {
+        let preview = locked_message(false, false, "");
+        let before = locked_message(true, false, "/var/log/example.log");
+        let after = locked_message(true, true, "/var/log/example.log");
+        for message in [&preview, &before, &after] {
+            assert!(message.starts_with(LOCKED_MESSAGE_PREFIX));
+            assert!(message.contains("Myrlyn"));
+            assert!(message.contains("Wait for any active package operation to finish"));
+        }
+        assert!(preview.contains("No packages were installed or removed by this preview"));
+        assert!(before.contains("No package transaction was approved"));
+        assert!(before.contains("/var/log/example.log"));
+        assert!(after.contains("partial changes may exist"));
+        assert!(after.contains("Check Package history"));
+        assert!(after.contains("/var/log/example.log"));
+        assert!(!after.contains("No package transaction was approved"));
+    }
+    #[test]
+    fn no_updates_requires_successful_empty_update_plan() {
+        for verb in ["dup", "up", "update", "live-dup", "live-up"] {
+            assert!(no_updates(verb, 0, true, false, false, false));
+        }
+        for verb in ["install", "live-remove", "verify", "live-verify", "demo"] {
+            assert!(!no_updates(verb, 0, true, false, false, false));
+        }
+        assert!(!no_updates("live-dup", 7, true, false, false, false));
+        assert!(!no_updates("live-dup", 106, true, false, false, false));
+        assert!(!no_updates("live-dup", 0, false, false, false, false));
+        assert!(!no_updates("live-dup", 0, true, true, false, false));
+        assert!(!no_updates("live-dup", 0, true, false, true, false));
+        assert!(!no_updates("live-dup", 0, true, false, false, true));
+        let (rows, size) = parse_summary(r#"<install-summary download-size="0"/>"#).unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(size, "0 B");
+    }
     #[test] fn real_error_choices_are_restricted() {
         let p = parse_prompt_mode(r#"<prompt id="7"><option value="a"/><option value="r"/><option value="i"/></prompt>"#, "", false, true).unwrap();
         assert_eq!(p.options.iter().map(|(v,_)| v.as_str()).collect::<Vec<_>>(), vec!["a", "r"]);
