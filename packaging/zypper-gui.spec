@@ -1,8 +1,8 @@
 
-%global cargo_version 2.0.0-beta.2
+%global cargo_version 2.0.0-beta.3
 
 Name:           zypper-gui-beta
-Version:        2.0.0~beta.2
+Version:        2.0.0~beta.3
 Release:        0
 Summary:        Graphical frontend for Zypper
 License:        GPL-3.0-or-later

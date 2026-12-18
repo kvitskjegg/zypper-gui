@@ -6,6 +6,7 @@ mod changes;
 mod admin_session;
 mod review_summary;
 mod interactive;
+mod package_size;
 
 fn config_path() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
@@ -152,7 +153,7 @@ fn main() -> Result<(), slint::PlatformError> {
         std::thread::spawn(move || {
             let result = Command::new("/usr/bin/konsole").args(["--nofork", "-e", "/usr/bin/pkexec", "/usr/bin/zypper", "refresh"]).status();
             let _ = weak.upgrade_in_event_loop(move |app| {
-                app.set_change_busy(false); app.set_packages_loaded(false); app.set_selected_package("".into()); app.set_selected_status("".into()); app.set_results(ModelRc::default()); app.set_has_more(false); app.set_search_partial(false); app.set_overview_updates("Not checked".into()); app.invoke_refresh_overview();
+                app.set_change_busy(false); app.set_packages_loaded(false); app.set_selected_package("".into()); app.set_selected_status("".into()); app.set_package_size("—".into()); app.set_results(ModelRc::default()); app.set_has_more(false); app.set_search_partial(false); app.set_overview_updates("Not checked".into()); app.invoke_refresh_overview();
                 app.set_operation_status(if result.is_ok() { "Refresh terminal closed — review its output before updating" } else { "Could not open refresh terminal" }.into());
             });
         });
@@ -257,12 +258,38 @@ fn main() -> Result<(), slint::PlatformError> {
             if let Err(e) = std::fs::create_dir_all(p.parent().unwrap()).and_then(|_| std::fs::write(&p, index.to_string())) { eprintln!("Cannot save theme: {e}"); }
         }
     });
+    // One metadata worker; rapid clicks coalesce instead of starting a
+    // Zypper process for every row. Only the current selection may update UI.
+    let (size_tx, size_rx) = std::sync::mpsc::channel::<[String; 4]>();
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        while let Ok(mut key) = size_rx.recv() {
+            while let Ok(next) = size_rx.recv_timeout(std::time::Duration::from_millis(120)) {
+                key = next;
+            }
+            let result = package_size::lookup(&key);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                if !app.get_busy() && [app.get_selected_package(), app.get_selected_version(), app.get_selected_arch(), app.get_selected_repo()]
+                    .iter().zip(&key).all(|(current, expected)| current.as_str() == expected.as_str())
+                { app.set_package_size(result.into()); }
+            });
+        }
+    });
+    let weak = app.as_weak();
+    app.on_inspect_package_size(move || {
+        if let Some(app) = weak.upgrade() {
+            app.set_package_size("Reading package sizes…".into());
+            if size_tx.send([app.get_selected_package(), app.get_selected_version(), app.get_selected_arch(), app.get_selected_repo()].map(|s| s.to_string())).is_err() {
+                app.set_package_size("Package sizes unavailable".into());
+            }
+        }
+    });
     let weak = app.as_weak();
     app.on_search(move |query, filter| {
         let Some(app) = weak.upgrade() else { return; };
         if app.get_busy() { return; }
         let query = if query.trim().is_empty() { "*".to_owned() } else { query.trim().to_owned() };
-        app.set_selected_package("".into()); app.set_selected_status("".into());
+        app.set_selected_package("".into()); app.set_selected_status("".into()); app.set_package_size("—".into());
         app.set_busy(true);
         app.set_packages_loaded(false);
         app.set_search_partial(false);
@@ -461,7 +488,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         if finished { slot.borrow_mut().take(); app.set_session_active(admin_session::active()); app.set_lab_progress(-1); app.set_lab_running(false); app.set_lab_waiting(false); app.set_lab_selected(-1);
             if app.get_lab_real() {
-                app.set_packages_loaded(false); app.set_selected_package("".into()); app.set_selected_status("".into()); app.set_results(ModelRc::default()); app.set_has_more(false); app.set_search_partial(false); app.set_overview_updates("Not checked".into()); app.invoke_refresh_overview();
+                app.set_packages_loaded(false); app.set_selected_package("".into()); app.set_selected_status("".into()); app.set_package_size("—".into()); app.set_results(ModelRc::default()); app.set_has_more(false); app.set_search_partial(false); app.set_overview_updates("Not checked".into()); app.invoke_refresh_overview();
                 if app.get_page() == 1 && matches!(app.get_lab_result(), 1 | 2) { app.invoke_search(app.get_query(), app.get_package_filter()); }
                 let weak = app.as_weak(); std::thread::spawn(move || { if reboot_needed() == Some(true) { let _ = weak.upgrade_in_event_loop(|app| app.set_restart_recommended(true)); } });
             }
@@ -561,7 +588,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 Ok(code) => { app.set_review_text(format!("Zypper exited with status {code}. Check package history for any changes.").into()); app.set_review_message("Operation did not complete successfully".into()); app.set_review_guidance("Check technical details and package history before retrying.".into()); app.set_operation_status("Operation did not complete successfully".into()); app.set_status_kind(2); },
                 Err(e) => { app.set_review_text(e.into()); app.set_review_message("Result unavailable".into()); app.set_review_guidance("Check technical details and package history.".into()); app.set_operation_status("Result unavailable".into()); app.set_status_kind(2); }
             }
-            app.set_selected_package("".into()); app.set_selected_status("".into()); app.set_results(ModelRc::default()); app.set_packages_loaded(false); app.set_search_partial(false); app.set_has_more(false); app.set_detail("Search again to refresh package data.".into()); app.set_search_status("Search again to refresh package data.".into()); app.invoke_clear_rpm();
+            app.set_selected_package("".into()); app.set_selected_status("".into()); app.set_package_size("—".into()); app.set_results(ModelRc::default()); app.set_packages_loaded(false); app.set_search_partial(false); app.set_has_more(false); app.set_detail("Search again to refresh package data.".into()); app.set_search_status("Search again to refresh package data.".into()); app.invoke_clear_rpm();
         }); });
     });
     let history = Arc::new(Mutex::new(Vec::<[String; 4]>::new()));
