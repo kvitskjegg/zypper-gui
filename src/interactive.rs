@@ -139,7 +139,7 @@ fn no_updates(verb: &str, code: i32, empty_plan: bool, stopped: bool, declined: 
 }
 
 fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> Result<String,String> {
-    if !matches!(verb,"dup"|"up"|"update"|"verify"|"install"|"remove"|"reinstall"|"rpm"|"live-install"|"live-remove"|"live-reinstall"|"live-verify" | "live-rpm" | "live-dup" | "live-up") { return Err("Unsupported preview command".into()); }
+    if !crate::package_variant::MODES.contains(&verb.strip_prefix("live-").unwrap_or(verb)) && !matches!(verb,"dup"|"up"|"update"|"verify"|"install"|"remove"|"reinstall"|"rpm"|"live-install"|"live-remove"|"live-reinstall"|"live-verify" | "live-rpm" | "live-dup" | "live-up") { return Err("Unsupported preview command".into()); }
     let real = verb.starts_with("live-");
     let (reservation, mut child, mut input, stdout) = crate::admin_session::take_lab(verb, target)?;
     enum Frame { Line(String), LogPath(String), Staged(String), Check(String), End(i32) }

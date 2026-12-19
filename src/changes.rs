@@ -9,9 +9,17 @@ pub fn system_update_verb() -> Option<&'static str> {
 }
 
 #[derive(Clone)]
-pub struct Changes { pub label: String, pub action: String, pub args: Vec<String>, pub lock_row: Option<String> }
+pub struct Changes { pub label: String, pub action: String, pub args: Vec<String>, pub lock_row: Option<String>, pub variant: Option<(String,String)> }
 impl Changes {
     pub fn new(kind: &str, target: &str) -> Result<Self,String> {
+        if crate::package_variant::MODES.contains(&kind) {
+            let args = crate::package_variant::args(kind, target)?;
+            let fields: Vec<_> = target.split('|').collect();
+            let action = crate::package_variant::label(kind).to_owned();
+            let label = format!("{action} {} {} ({}){}", fields[0], fields[1], fields[2],
+                if fields[3].is_empty() { String::new() } else { format!(" · {}", fields[3]) });
+            return Ok(Self {label, action, args, lock_row: None, variant: Some((kind.into(),target.into()))});
+        }
         let (label, action, mut args) = match kind {
             "reinstall" => {
                 if target.is_empty() || !target.as_bytes()[0].is_ascii_alphanumeric() && target.as_bytes()[0] != b'_' || target.len() > 255 || !target.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c)) { return Err("Invalid package name".into()); }
@@ -33,7 +41,7 @@ impl Changes {
             "verify" => ("System check".into(), "Apply fixes", vec!["verify".into()]),
             _ => return Err("Unknown action".into()),
         };
-        Ok(Self {label, action: action.into(), args: std::mem::take(&mut args), lock_row: None})
+        Ok(Self {label, action: action.into(), args: std::mem::take(&mut args), lock_row: None, variant: None})
     }
     pub fn admin(kind: &str, target: &str, value: &str) -> Result<Self,String> {
         let target = target.trim(); let value = value.trim();
@@ -57,20 +65,24 @@ impl Changes {
             }
             _ => return Err("Unknown action".into()),
         };
-        Ok(Self { label: if kind == "lock-remove" { format!("{action}: {target}") } else { format!("{action}: {target} {value}") }, action: action.into(), args, lock_row: if kind == "lock-remove" { Some(value.into()) } else { None } })
+        Ok(Self { label: if kind == "lock-remove" { format!("{action}: {target}") } else { format!("{action}: {target} {value}") }, action: action.into(), args, lock_row: if kind == "lock-remove" { Some(value.into()) } else { None }, variant: None })
     }
     pub fn command(&self) -> String {
         let args = self.args.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect::<Vec<_>>().join(" ");
-        format!("sudo zypper {args}")
+        format!("sudo zypper {}{args}", if self.variant.is_some() { "--no-refresh " } else { "" })
     }
     pub fn preview(&self) -> Result<(bool,String),String> {
-        let mut request = vec!["preview".to_owned()]; request.extend(self.args.clone());
+        let request = if let Some((mode, target)) = &self.variant {
+            vec!["preview-variant".into(), mode.clone(), target.clone()]
+        } else {
+            let mut request = vec!["preview".to_owned()]; request.extend(self.args.clone()); request
+        };
         if let Some(result) = crate::admin_session::request(&request) {
             let (code, out, err) = result?;
             return Ok((code == 0, format!("{}\n{}\nProcess result: exit status: {code}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err))));
         }
         let mut args = self.args.clone(); args.insert(1,"--dry-run".into());
-        let out = Command::new("/usr/bin/pkexec").args(["/usr/bin/env", "LC_ALL=C.UTF-8", "/usr/bin/zypper", "--non-interactive"]).args(args).output().map_err(|e|e.to_string())?;
+        let out = Command::new("/usr/bin/pkexec").args(["/usr/bin/env", "LC_ALL=C.UTF-8", "/usr/bin/zypper", "--non-interactive"]).args(if self.variant.is_some() { &["--no-refresh"][..] } else { &[][..] }).args(args).output().map_err(|e|e.to_string())?;
         let text = format!("{}\n{}\nProcess result: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr),out.status);
         Ok((out.status.success(), text))
     }
@@ -95,7 +107,7 @@ impl Changes {
         let dir = PathBuf::from(String::from_utf8(out.stdout).map_err(|e|e.to_string())?.trim_end());
         let file = dir.join("status");
         let result = (|| {
-            Command::new("/usr/bin/konsole").args(["--nofork", "-e", "/bin/bash", "-c", "status=$1; shift; /usr/bin/pkexec /usr/bin/zypper \"$@\"; rc=$?; printf '%s\\n' \"$rc\" > \"$status\"; exit \"$rc\"", "zypper-gui"]).arg(&file).args(&self.args).status().map_err(|e|format!("Cannot open Konsole: {e}"))?;
+            Command::new("/usr/bin/konsole").args(["--nofork", "-e", "/bin/bash", "-c", "status=$1; shift; /usr/bin/pkexec /usr/bin/zypper \"$@\"; rc=$?; printf '%s\\n' \"$rc\" > \"$status\"; exit \"$rc\"", "zypper-gui"]).arg(&file).args(if self.variant.is_some() { &["--no-refresh"][..] } else { &[][..] }).args(&self.args).status().map_err(|e|format!("Cannot open Konsole: {e}"))?;
             std::fs::read_to_string(&file).map_err(|_| "Terminal closed before a result was recorded. Check package history.".to_owned())?.trim().parse::<i32>().map_err(|_|"Invalid exit status".into())
         })();
         let _ = std::fs::remove_dir_all(dir); result

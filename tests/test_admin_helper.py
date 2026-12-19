@@ -17,6 +17,14 @@ helper = importlib.util.module_from_spec(spec)
 loader.exec_module(helper)
 
 class AdminTests(unittest.TestCase):
+    def test_refresh_fixed_command(self):
+        self.assertEqual(helper.command(['refresh']), ['/usr/bin/zypper', '--non-interactive', 'refresh'])
+        for args in (['refresh', '--gpg-auto-import-keys'], ['refresh', '--no-gpg-checks'],
+                     ['refresh', '--force'], ['refresh', 'Games'], ['admin', 'refresh'],
+                     ['preview', 'refresh']):
+            with self.assertRaises(ValueError):
+                helper.command(args)
+
     def test_allowed(self):
         for args in (['addlock','--','plocate-gui'], ['removerepo','--','openSUSE:repo-oss'], ['modifyrepo','--enable','--','Games'], ['modifyrepo','--disable','--','Games'], ['modifyrepo','--priority','99','--','Games'], ['addrepo','--','https://example.org/repo/','Games']):
             self.assertEqual(helper.command(['admin', *args]), helper.BASE + args)
@@ -33,6 +41,31 @@ class AdminTests(unittest.TestCase):
         with patch.object(helper, 'system_update_verb', return_value='dup'):
             self.assertIn('--dry-run',helper.command(['preview','dup']))
         self.assertEqual(helper.command(['history'])[-1],'/var/log/zypp/history')
+
+class VariantTests(unittest.TestCase):
+    def test_exact_variant_commands(self):
+        target = 'snappergui|2.0.0~beta.1-2.1|x86_64|home:bjarte_k'
+        repo = b'1 | home:bjarte_k | Linux Desktop Tools | Yes | Yes | Yes | 99 | 99 | rpm-md | https://example.invalid\n'
+        with patch.object(helper.subprocess, 'run', return_value=CompletedProcess([],0,repo,b'')):
+            for mode, flags in [('variant-install',[]), ('variant-upgrade',[]), ('variant-downgrade',['--oldpackage']), ('variant-reinstall',['--force'])]:
+                args = ['install','--name','--from','home:bjarte_k',*flags,'--','snappergui.x86_64=2.0.0~beta.1-2.1']
+                self.assertEqual(helper.transaction_command(['transaction',mode,target]), ['/usr/bin/zypper','--xmlout','--no-refresh',*args])
+                self.assertEqual(helper.lab_command(['lab',mode,target]), ['/usr/bin/zypper','--xmlout','--no-refresh',args[0],'--dry-run',*args[1:]])
+                self.assertEqual(helper.command(['preview-variant',mode,target]), helper.BASE+[args[0],'--dry-run',*args[1:]])
+        self.assertEqual(helper.transaction_command(['transaction','variant-remove','foo|1:2-3|i586|']), ['/usr/bin/zypper','--xmlout','--no-refresh','remove','--name','--','foo.i586=1:2-3'])
+
+    def test_reject_invalid_variants(self):
+        for target in ('foo*|1-1|x86_64|repo', 'foo|1|x86_64|repo','foo|1-1|badarch|repo', 'foo|1-1|x86_64|https://repo', 'foo|1-1|x86_64|1', 'foo|1-1|x86_64|@System', 'foo|1-1|x86_64|--force', 'foo|1-1|x86_64|repo|--no-gpg-checks', 'foo|1-1|x86_64|repo\nextra', 'foo|1-1|x86_64|'):
+            for prefix,builder in [('lab',helper.lab_command),('transaction',helper.transaction_command),('preview-variant',helper.command)]:
+                with self.assertRaises(ValueError): builder([prefix,'variant-install',target])
+        with self.assertRaises(ValueError): helper.variant_args('variant-remove','foo|1-1|x86_64|repo')
+
+    def test_require_configured_unique_enabled_alias(self):
+        target = 'foo|1-1|x86_64|repo'
+        repo = b'1 | repo | Example | Yes | Yes | Yes | 99 | 99 | rpm-md | https://example.invalid\n'
+        for data in (b'', repo.replace(b' | Yes |', b' | No |'), repo + repo.replace(b'1 | repo | Example', b'2 | other | repo')):
+            with patch.object(helper.subprocess, 'run', return_value=CompletedProcess([],0,data,b'')):
+                with self.assertRaises(ValueError): helper.transaction_command(['transaction','variant-install',target])
 
 class PrivateLogTests(unittest.TestCase):
     def test_no_arbitrary_log_request(self):
@@ -123,7 +156,7 @@ class LabTests(unittest.TestCase):
         p = '<prompt id="1"><description>Missing &apos;libuuid&apos;</description><option value="1"/><option value="2"/></prompt>'
         q = '<prompt id="1"><description>Missing python313-cbor2</description><option value="1"/><option value="2"/></prompt>'
         rc, out = self.run_fixture([(p,'1'),(q,'2')], ['1','2'])
-        self.assertEqual(rc,0); self.assertIn(b'LAB9\n',out); self.assertIn(b'</stream>',out); self.assertNotIn(b'\r\n1\r\n',out); self.assertNotIn(b'\r\n2\r\n',out)
+        self.assertEqual(rc,0); self.assertIn(b'LAB10\n',out); self.assertIn(b'</stream>',out); self.assertNotIn(b'\r\n1\r\n',out); self.assertNotIn(b'\r\n2\r\n',out)
 
     def test_wrong_answer_rejected(self):
         p = '<prompt id="1"><option value="1"/></prompt>'
@@ -205,9 +238,9 @@ sys.exit(h['main']())
                 self.assertLess(len(data), 4096)
             return data
         try:
-            self.assertEqual(line(), b'READY LAB9 2.0.0-beta.3\n')
+            self.assertEqual(line(), b'READY LAB10 2.0.0-rc.1\n')
             for request in (('lab','verify'), ('lab','dup'), ('lab','install','plocate-gui'), ('lab','rpm','/tmp/file with spaces.rpm')):
-                send(*request); self.assertEqual(line(), b'LAB9\n')
+                send(*request); self.assertEqual(line(), b'LAB10\n')
                 payload = b''
                 while True:
                     header = line()
@@ -219,7 +252,7 @@ sys.exit(h['main']())
                 self.assertIn(b'END 99',payload)
                 self.assertIn(b'</stream>',payload)
                 proc.stdin.write(b'ACK\n'); proc.stdin.flush(); self.assertEqual(line(), b'RESUMED\n')
-            send('lab','install','stop-fixture'); self.assertEqual(line(), b'LAB9\n')
+            send('lab','install','stop-fixture'); self.assertEqual(line(), b'LAB10\n')
             header = line(); kind,size = header.split(); self.assertEqual(kind,b'DATA'); exact(int(size))
             proc.stdin.write(b'STOP\n'); proc.stdin.flush()
             while True:

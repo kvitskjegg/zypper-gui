@@ -1,10 +1,18 @@
-# Zypper GUI 2.0.0-beta.2
+# Zypper GUI 2.0.0-rc.1
 
 **The power of Zypper, without the complexity of the command line.**
 Experimental Rust/Slint frontend for openSUSE. Build with `cargo run --release`.
 Requires zypper, rpm, pkexec, konsole and kdialog at runtime. Do not run the GUI as root.
 
-Package installation/removal, local RPM installation, updates and system checks use a privileged dry-run, then an explicit review screen. The actual action runs interactively in Konsole with a fresh Zypper confirmation. No automatic acceptance of keys or questions. Package selection targets the package name, not the particular version or repository row. Repository and lock changes require an explicit review and run interactively in Konsole. Selected lock removal uses a validated lock number. The status bar shows activity, not measured progress. History reads the last 1000 lines of /var/log/zypp/history, with optional explicit pkexec authentication. Filter loaded events without refreshing; install events are not necessarily new installations. Exit status 0 does not guarantee changes were made. No compile or runtime verification was possible in the preparation environment. Test on a disposable system first. Do not close Konsole during a package operation.
+Zypper GUI 2.0 RC1 is a release candidate. Features include package search and sorting, repository refresh, exact package selection (version, architecture and repository), package installation/removal, local RPM review, updates, system checks, repository management, package locks and history.
+
+Choose Konsole (terminal) for the standard package workflow. The interactive GUI is experimental and requires explicit approval of the actual transaction; previews are dry-runs. Review every dependency change before approval. Keys and licenses are never accepted automatically. Unlock administrator to use the matching LAB10 / 2.0.0-rc.1 helper; close the GUI before reinstalling it. Repository refresh can reuse the authenticated session.
+
+Use a disposable snapshot-backed openSUSE VM to test real graphical transactions. Unknown prompts and interrupted transactions may still require administrator review. Check package history and the supervisor log before retrying. See BETA-TESTING.md and packaging/BUILD-RPM.md for the acceptance checklist and build instructions.
+
+## Development history
+
+The sections below describe earlier releases, including limitations superseded by later changes.
 
 Alpha 6: fixed review layout with one scrollable, selectable TextEdit and compact buttons. Summary cards parse recognized English Zypper summary lines; unknown counts are shown as a dash. Raw output and interactive final confirmation remain authoritative. Copy text with Ctrl+A/Ctrl+C while the text area has focus. The UI has not been compiled in the preparation environment.
 

@@ -70,6 +70,13 @@ def require_update_verb(verb):
 
 
 def command(parts):
+    # Fixed metadata refresh only. With normal repository GPG policy, unknown
+    # keys are rejected in non-interactive mode. Never add trust bypass flags.
+    if parts == ['refresh']:
+        return ['/usr/bin/zypper', '--non-interactive', 'refresh']
+    if len(parts) == 3 and parts[0] == 'preview-variant':
+        args = checked_variant_args(parts[1], parts[2])
+        return BASE + [args[0], '--dry-run', *args[1:]]
     if parts == ['history']:
         return ['/usr/bin/tail', '-n', '1000', '/var/log/zypp/history']
     if parts and parts[0] == 'admin':
@@ -95,9 +102,54 @@ def command(parts):
     return ['/usr/bin/zypper', '--non-interactive', args[0], '--dry-run', *args[1:]]
 
 # The lab temporarily owns this authenticated session. No general-purpose root shell,
-# arbitrary command arguments, refresh or automatic trust is permitted.
+# arbitrary command arguments or automatic trust is permitted in the lab.
 def package_target(target):
     return bool(re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.+-]{0,254}', target))
+
+
+VARIANT_MODES = ('variant-install', 'variant-upgrade', 'variant-downgrade', 'variant-reinstall', 'variant-remove')
+VARIANT_ARCHES = ('noarch', 'x86_64', 'i586', 'i686', 'i486', 'i386', 'aarch64', 'armv7hl', 'armv6hl', 'ppc64le', 'ppc64', 's390x', 'riscv64')
+
+
+def variant_args(mode, target):
+    # Four independent fields, not a user-supplied command or capability.
+    if mode not in VARIANT_MODES or len(target) > 1024:
+        raise ValueError('Unsupported package variant request')
+    fields = target.split('|')
+    if len(fields) != 4:
+        raise ValueError('Invalid package variant')
+    name, edition, arch, repo = fields
+    if (not package_target(name) or len(edition) > 255
+            or not re.fullmatch(r'(?:[0-9]+:)?[A-Za-z0-9_][A-Za-z0-9_.+~^]*-[A-Za-z0-9_.+~^]+', edition)
+            or arch not in VARIANT_ARCHES):
+        raise ValueError('Invalid package variant')
+    selector = f'{name}.{arch}={edition}'
+    if mode == 'variant-remove':
+        if repo:
+            raise ValueError('Removal must target the installed identity')
+        return ['remove', '--name', '--', selector]
+    if not alias(repo) or not re.match(r'[A-Za-z0-9_]', repo):
+        raise ValueError('Invalid repository alias')
+    args = ['install', '--name', '--from', repo]
+    if mode == 'variant-reinstall':
+        args.append('--force')
+    if mode == 'variant-downgrade':
+        args.append('--oldpackage')
+    return args + ['--', selector]
+
+
+def checked_variant_args(mode, target):
+    args = variant_args(mode, target)
+    if mode != 'variant-remove':
+        repo = target.split('|')[3]
+        result = subprocess.run(BASE + ['repos', '--details'], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV,
+                                umask=0o022, timeout=30)
+        fields = [list(map(str.strip, line.split('|'))) for line in result.stdout.decode('utf-8', 'replace').splitlines()]
+        matches = [f for f in fields if len(f) >= 10 and f[0].isdigit() and repo in (f[1], f[2])]
+        if result.returncode or len(matches) != 1 or matches[0][1] != repo or matches[0][3] != 'Yes':
+            raise ValueError('Selected repository is not uniquely enabled. Refresh and search again.')
+    return args
 
 
 def local_rpm(target):
@@ -108,6 +160,9 @@ def local_rpm(target):
 
 
 def lab_command(parts):
+    if len(parts) == 3 and parts[0] == 'lab' and parts[1] in VARIANT_MODES:
+        args = checked_variant_args(parts[1], parts[2])
+        return ['/usr/bin/zypper', '--xmlout', '--no-refresh', args[0], '--dry-run', *args[1:]]
     if len(parts) == 2 and parts[0] == 'lab' and parts[1] in ('dup', 'up', 'update', 'verify'):
         if parts[1] != 'verify':
             require_update_verb(parts[1])
@@ -129,6 +184,8 @@ def lab_command(parts):
 
 
 def transaction_command(parts):
+    if len(parts) == 3 and parts[0] == 'transaction' and parts[1] in VARIANT_MODES:
+        return ['/usr/bin/zypper', '--xmlout', '--no-refresh', *checked_variant_args(parts[1], parts[2])]
     if parts in (['transaction', 'dup'], ['transaction', 'up']):
         require_update_verb(parts[1])
         return ['/usr/bin/zypper', '--xmlout', '--no-refresh', parts[1]]
@@ -296,7 +353,7 @@ def interactive_lab(cmd, initial=b'', input_fd=0, output=None):
     deadline = time.monotonic() + IDLE
     stop_attempted = False
     try:
-        output.write(b'LAB9\n'); output.flush()
+        output.write(b'LAB10\n'); output.flush()
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -449,7 +506,7 @@ def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_inf
         child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=ENV, umask=0o022, preexec_fn=attach_terminal)
         os.close(slave); slave = -1
         record(f'Zypper PID: {child.pid}\n'.encode())
-        emit(b'LAB9\n')
+        emit(b'LAB10\n')
         emit(f'LOG {log.name}\n'.encode())
         if staged_info:
             record(f'Staged RPM: {staged_info}\n'.encode())
@@ -639,7 +696,7 @@ def main():
     def remember_log(path):
         nonlocal last_log
         last_log = path
-    print('READY LAB9 2.0.0-beta.3', flush=True)
+    print('READY LAB10 2.0.0-rc.1', flush=True)
     # Unbuffered reads prevent select from missing a buffered request.
     buf = b''
     deadline = time.monotonic() + IDLE
@@ -672,7 +729,13 @@ def main():
                             sys.stdout.buffer.write(f'ERROR {message}\n'.encode()); sys.stdout.buffer.flush()
                             return 125
                     else:
-                        rc = transaction_lab(transaction_command(parts), log_created=remember_log) if parts[0] == 'transaction' else interactive_lab(lab_command(parts))
+                        try:
+                            cmd = transaction_command(parts) if parts[0] == 'transaction' else lab_command(parts)
+                        except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+                            message = ' '.join(str(exc).splitlines())[:1024]
+                            sys.stdout.buffer.write(f'ERROR {message}\n'.encode()); sys.stdout.buffer.flush()
+                            return 125
+                        rc = transaction_lab(cmd, log_created=remember_log) if parts[0] == 'transaction' else interactive_lab(cmd)
                     if rc == 125:
                         return 125  # Abort/invalid input: discard authentication.
                     sys.stdout.buffer.write(f'END {rc}\n'.encode())

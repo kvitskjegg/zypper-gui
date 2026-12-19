@@ -1,8 +1,8 @@
 
-%global cargo_version 2.0.0-beta.3
+%global cargo_version 2.0.0-rc.1
 
 Name:           zypper-gui-beta
-Version:        2.0.0~beta.3
+Version:        2.0.0~rc.1
 Release:        0
 Summary:        Graphical frontend for Zypper
 License:        GPL-3.0-or-later
@@ -50,7 +50,7 @@ Features include:
 - Polkit-based administrator authentication
 - Multiple colour themes
 
-This beta retains Konsole as an alternative for package operations.
+This release candidate retains Konsole as an alternative for package operations.
 
 %prep
 %setup -q -n zypper-gui-%{cargo_version}
@@ -88,7 +88,7 @@ install -D -m 0644 packaging/io.github.bjarte_k.zypper_gui.metainfo.xml \
 install -D -m 0644 packaging/io.github.bjarte_k.zypper_gui.policy \
     %{buildroot}%{_datadir}/polkit-1/actions/io.github.bjarte_k.zypper_gui.policy
 
-sed -i 's/^Name=.*/Name=Zypper GUI 2.0 Beta/' \
+sed -i 's/^Name=.*/Name=Zypper GUI 2.0 RC1/' \
     %{buildroot}%{_datadir}/applications/io.github.bjarte_k.zypper_gui.desktop
 
 %check

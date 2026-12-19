@@ -5,8 +5,8 @@
   <summary>Graphical frontend for Zypper</summary>
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>GPL-3.0-or-later</project_license>
-  <description><p>Review system updates, manage packages and repositories, inspect local RPM files, and review package history on openSUSE. Graphical transactions in this beta are experimental.</p></description>
+  <description><p>Review system updates, manage packages and repositories, inspect local RPM files, and review package history on openSUSE. Graphical transactions in this release candidate are experimental.</p></description>
   <launchable type="desktop-id">io.github.bjarte_k.zypper_gui.desktop</launchable>
   <url type="homepage">https://linuxdesktoptools.rf.gd</url>
-  <releases><release version="2.0.0-beta.3" date="2026-12-18" type="development"/></releases>
+  <releases><release version="2.0.0-rc.1" date="2026-12-19" type="development"/><release version="2.0.0-beta.3" date="2026-12-18" type="development"/></releases>
 </component>

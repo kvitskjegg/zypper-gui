@@ -1,8 +1,8 @@
-# Beta 3 acceptance checklist
+# RC1 acceptance checklist
 
-Use a disposable snapshot-backed openSUSE VM. Keep Beta 2 and its matching helper available.
+Use a disposable snapshot-backed openSUSE VM. Keep Beta 3 and its matching helper available for rollback.
 
-- Build with cargo test and cargo run --release. Reinstall the exact Beta 3 administrator helper and verify LAB9 / 2.0.0-beta.3.
+- Build with cargo test and cargo run --release. Reinstall the exact RC1 administrator helper and verify LAB10 / 2.0.0-rc.1.
 - Verify Tumbleweed and Slowroll use dup, Leap uses up, and unknown distribution IDs are refused. Test on each distribution; simulation alone is insufficient.
 - Exercise preview, Stop before approval, normal cancel, admin expiry and session reuse.
 - Install, reinstall and remove a nonessential repository package. Verify package history and RPM state.
@@ -28,3 +28,18 @@ Beta 3 additions:
 - Select repositories, toggle active/all, show/copy metadata, add a repository and edit priority in a disposable VM. Check that the list gets more space.
 - Run a simulation with multiple questions; make sure long solver choices can be read and all buttons remain accessible. Check the summary occupies available height during approval and the progress area remains stable when reported percentages disappear.
 - Confirm Standard preview labels and verify Stop/approval restrictions still work.
+
+RC1 development checks (package list):
+- Click Package, Version, Arch, Repository and Status twice; verify ascending/descending indicators and consistent ordering when loading more than 500 rows.
+- Verify RPM ordering (1.9 < 1.10, prereleases before final releases, epoch before version).
+- Search again, change the Available/Installed filter, and refresh repositories; verify sort direction stays selected.
+- Refresh from Packages: confirm current query and filter are used again after refresh finishes. Test success, cancellation, and a busy package manager; a failed refresh must not be reported as successful. No automated key acceptance.
+- Resize to the minimum window size, and confirm the refresh action remains accessible.
+- Install the updated matching administrator helper. Unlock once; refresh from Packages and Updates without any further password prompt. Lock/expire the session and verify authentication is required. Verify cancelled authentication produces no successful refresh.
+- On a disposable VM with an unknown repository signing key, verify the session refresh refuses automatic trust, reports failure and shows details. Explicitly choose Refresh in Konsole only if a trust decision is needed; never retry automatically. Confirm normal GPG policy remains unchanged.
+
+- RC1 exact package selection: search a package with both x86_64 and i586 variants and multiple repository versions. Check displayed command and final plan in both Konsole and interactive GUI. Verify actual installed edition/architecture against RPM and package history. Select an older edition for an explicit downgrade; reinstall only the selected available edition. If Zypper proposes alternative solver choices, review the entire new plan before approval.
+- Test a locally installed package shown as (System Packages); no arbitrary version reinstall should be offered. Removal must request the selected edition/architecture. Test duplicate repository names, disabled repositories, partial search, rapid row changes and refresh. Lock package remains name-based.
+- Test the new LAB10 helper, rejection of mismatched old helpers, and invalid variant requests. No automatic trust, license acceptance or transaction confirmation.
+
+- Select 0ad, plocate and a library/data package. Compare summary and full description with the selected Zypper info record; no metadata from a different edition/architecture/repository should be shown. Test missing descriptions, rapid row selection, and opening/closing the longer description at minimum window size. Install and preview actions must remain accessible.

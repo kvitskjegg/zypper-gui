@@ -1,5 +1,5 @@
 use std::{io::{BufRead, BufReader, Read, Write}, process::{Child, ChildStdin, ChildStdout, Command, Stdio}, sync::{Mutex, MutexGuard, OnceLock}};
-pub const PROTOCOL: &str = "LAB9";
+pub const PROTOCOL: &str = "LAB10";
 const HELPER: &str = match option_env!("ZYPPER_GUI_HELPER_PATH") { Some(path) => path, None => "/usr/local/libexec/zypper-gui-admin-session" };
 struct Session { child: Child, input: ChildStdin, output: BufReader<ChildStdout> }
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
@@ -54,7 +54,7 @@ pub fn request(parts: &[String]) -> Option<Result<(i32, Vec<u8>, Vec<u8>), Strin
 // Reserve the session mutex for the entire lab. Only a complete framed END
 // permits returning the authenticated session to normal request mode.
 pub fn take_lab(verb: &str, target: &str) -> Result<(LabReservation, Child, ChildStdin, BufReader<ChildStdout>), String> {
-    if !matches!(verb, "dup" | "up" | "update" | "verify" | "install" | "remove" | "reinstall" | "rpm" | "live-install" | "live-remove" | "live-reinstall" | "live-verify" | "live-rpm" | "live-dup" | "live-up") { return Err("Unsupported lab command".into()); }
+    if !crate::package_variant::MODES.contains(&verb.strip_prefix("live-").unwrap_or(verb)) && !matches!(verb, "dup" | "up" | "update" | "verify" | "install" | "remove" | "reinstall" | "rpm" | "live-install" | "live-remove" | "live-reinstall" | "live-verify" | "live-rpm" | "live-dup" | "live-up") { return Err("Unsupported lab command".into()); }
     let mut slot = state().lock().map_err(|_| "Administrator session unavailable")?;
     let mut s = slot.take().ok_or("Unlock administrator before starting a live test.")?;
     if !matches!(s.child.try_wait(), Ok(None)) { return Err("Administrator session expired. Unlock again.".into()); }
@@ -96,5 +96,5 @@ fn check_greeting(line: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test] fn matching_greeting() { assert!(check_greeting(&format!("READY {} {}\n", PROTOCOL, env!("CARGO_PKG_VERSION"))).is_ok()); }
-    #[test] fn incompatible_greetings() { for line in ["READY\n", "READY LAB6 2.0.0-alpha.20\n", "READY LAB9 wrong\n", "", "garbage\n"] { assert!(check_greeting(line).is_err()); } }
+    #[test] fn incompatible_greetings() { for line in ["READY\n", "READY LAB6 2.0.0-alpha.20\n", "READY LAB10 wrong\n", "READY LAB9 2.0.0-rc.1\n", "READY LAB10 2.0.0-beta.3\n", "", "garbage\n"] { assert!(check_greeting(line).is_err()); } }
 }

@@ -61,9 +61,24 @@ component PackageLine inherits Rectangle {
         Label { text: root.version; width: (root.width - 52px) * 0.28; overflow: elide; font-size: 12px; }
         Label { text: root.arch; width: (root.width - 52px) * 0.10; overflow: elide; font-size: 12px; }
         Label { text: root.repository; width: (root.width - 52px) * 0.19; overflow: elide; font-size: 12px; }
-        Label { text: root.status == "not-installed" ? "Available" : root.status == "installed" ? "Installed" : root.status; width: (root.width - 52px) * 0.13; overflow: elide; font-size: 12px; color: root.status == "installed" ? Theme.success : Theme.foreground; }
+        Label { text: root.status == "not-installed" ? "Available" : root.status == "installed" ? "Installed" : root.status == "other-version" ? "Other version" : root.status; width: (root.width - 52px) * 0.13; overflow: elide; font-size: 12px; color: root.status == "installed" ? Theme.success : Theme.foreground; }
     }
     row-touch := TouchArea { enabled: !root.header; clicked => { root.clicked(); } }
+}
+component PackageHeader inherits Rectangle {
+    in property <int> sort-column;
+    in property <bool> descending;
+    in property <bool> enabled;
+    callback sort(int);
+    height: 32px; background: Theme.active;
+    HorizontalLayout { x: 0px; y: 0px; width: root.width; height: root.height; padding-left: 10px; padding-right: 10px; spacing: 8px;
+        for name[i] in ["Package", "Version", "Arch", "Repository", "Status"]: Rectangle {
+            width: (root.width - 52px) * [0.30, 0.28, 0.10, 0.19, 0.13][i];
+            background: header-touch.has-hover && root.enabled ? Theme.border : transparent;
+            Label { width: parent.width; height: parent.height; text: name + (root.sort-column == i ? (root.descending ? " ↓" : " ↑") : ""); color: root.sort-column == i ? Theme.accent : Theme.foreground; font-size: i == 0 ? 14px : 12px; overflow: elide; }
+            header-touch := TouchArea { enabled: root.enabled; clicked => { root.sort(i); } }
+        }
+    }
 }
 export component MainWindow inherits Window {
     in property <string> app-version;
@@ -75,6 +90,9 @@ export component MainWindow inherits Window {
     in-out property <int> page: 8;
     in-out property <string> query: "";
     in-out property <int> package-filter: 0;
+    in property <int> sort-column: 0;
+    in property <bool> sort-descending: false;
+    callback sort-packages(int);
     in property <bool> session-available: false;
     in property <bool> session-active: false;
     in property <bool> session-busy: false;
@@ -91,7 +109,10 @@ export component MainWindow inherits Window {
     in property <string> lab-log-status: "";
     in-out property <bool> developer-mode: false;
     callback read-transaction-log();
-    callback refresh-repositories();
+    callback refresh-repositories(bool);
+    in property <bool> refresh-failed: false;
+    in property <string> refresh-details: "";
+    in-out property <bool> refresh-details-open: false;
     in property <[LabOption]> lab-options;
     in property <[string]> lab-summary: ["", "", "", "", ""];
     in property <bool> lab-has-summary: false;
@@ -194,6 +215,14 @@ export component MainWindow inherits Window {
     in-out property <string> selected-repo: "";
     in-out property <string> selected-arch: "";
     in property <string> package-size: "—";
+    in property <string> package-summary: "";
+    in property <string> package-description: "";
+    in-out property <bool> package-description-open: false;
+    in property <string> variant-mode: "";
+    in property <string> variant-label: "";
+    in property <string> variant-target: "";
+    in property <string> variant-remove: "";
+    in property <string> variant-note: "";
     callback inspect-package-size();
     in-out property <string> admin-target: "";
     in-out property <string> admin-value: "";
@@ -366,45 +395,59 @@ export component MainWindow inherits Window {
                     if root.page == 1 && !root.review-open && !root.lab-open: VerticalLayout { horizontal-stretch: 1; vertical-stretch: 1; padding: 18px; spacing: 6px;
                         Label { text: "Packages"; font-size: 28px; font-weight: 700; height: 32px; }
                         HorizontalLayout { spacing: 8px;
-                            LineEdit { text <=> root.query; placeholder-text: "Package name"; enabled: !root.busy && !root.blocked; accepted => { root.search(root.query, root.package-filter); } }
-                            Action { compact: true; width: 100px; label: "Clear"; enabled: !root.busy; clicked => { root.query = ""; root.search("", root.package-filter); } }
-                            Action { compact: true; width: 130px; label: root.busy ? "Searching..." : "Search"; enabled: !root.busy && !root.blocked; selected: true; clicked => { root.search(root.query, root.package-filter); } }
+                            LineEdit { text <=> root.query; placeholder-text: "Package name"; enabled: !root.active-work && !root.blocked; accepted => { root.search(root.query, root.package-filter); } }
+                            Action { compact: true; width: 100px; label: "Clear"; enabled: !root.active-work && !root.blocked; clicked => { root.query = ""; root.search("", root.package-filter); } }
+                            Action { compact: true; width: 130px; label: root.busy ? "Searching..." : "Search"; enabled: !root.active-work && !root.blocked; selected: true; clicked => { root.search(root.query, root.package-filter); } }
                         }
                         HorizontalLayout { spacing: 8px;
-                            for name[i] in ["All packages", "Available", "Installed"]: Action { compact: true; width: 140px; label: name; selected: root.package-filter == i; enabled: !root.busy && !root.blocked; clicked => { root.package-filter = i; root.search(root.query, i); } }
+                            for name[i] in ["All packages", "Available", "Installed"]: Action { compact: true; width: 110px; label: name; selected: root.package-filter == i; enabled: !root.active-work && !root.blocked; clicked => { root.package-filter = i; root.search(root.query, i); } }
                             Rectangle { horizontal-stretch: 1; }
+                            Action { compact: true; width: 168px; label: "Refresh repositories"; enabled: !root.active-work && !root.blocked; clicked => { root.refresh-repositories(false); } }
                         }
                         Muted { text: root.search-status; height: 22px; }
-                        if root.search-partial: Muted { text: "Some repositories were skipped (106). Results may be incomplete. Refresh repositories in Konsole, then search again."; color: #e4bf75; wrap: word-wrap; min-height: 42px; }
-                        PackageLine { name: "Package"; version: "Version"; arch: "Arch"; repository: "Repository"; status: "Status"; header: true; }
+                        if root.refresh-failed: VerticalLayout { spacing: 4px;
+                            Muted { text: "Refresh incomplete. Review details. If Zypper needs a trust decision, retry in Konsole and verify the key before accepting."; color: #e4bf75; wrap: word-wrap; min-height: 30px; }
+                            HorizontalLayout { spacing: 8px;
+                                Action { compact: true; width: 110px; label: root.refresh-details-open ? "Hide details" : "Show details"; clicked => { root.refresh-details-open = !root.refresh-details-open; } }
+                                Action { compact: true; width: 165px; label: "Refresh in Konsole"; enabled: !root.active-work && !root.blocked; clicked => { root.refresh-repositories(true); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.refresh-details-open: TextEdit { text: root.refresh-details; read-only: true; wrap: TextWrap.word-wrap; height: 100px; }
+                        }
+                        if root.search-partial: Muted { text: "Some repositories were skipped (106). Results may be incomplete. Select Refresh repositories to reload the package list."; color: #e4bf75; wrap: word-wrap; min-height: 42px; }
+                        PackageHeader { sort-column: root.sort-column; descending: root.sort-descending; enabled: root.packages-loaded && !root.active-work && !root.blocked; sort(column) => { root.sort-packages(column); } }
                         ScrollView { vertical-stretch: 1; min-height: 80px; content-width: self.width;
                             VerticalLayout { spacing: 1px; alignment: start;
                                 for pkg in root.results: PackageLine { name: pkg.name; version: pkg.version; arch: pkg.arch; repository: pkg.repository; status: pkg.status; selected: root.detail == pkg.name + " | " + pkg.version + " | " + pkg.arch + " | Repository: " + pkg.repository + " | " + pkg.status; clicked => { root.selected-package = pkg.name; root.selected-status = pkg.status; root.selected-version = pkg.version; root.selected-repo = pkg.repository; root.selected-arch = pkg.arch; root.detail = pkg.name + " | " + pkg.version + " | " + pkg.arch + " | Repository: " + pkg.repository + " | " + pkg.status; root.inspect-package-size(); } }
                             }
                         }
-                        if root.has-more: HorizontalLayout { Rectangle { horizontal-stretch: 1; } Action { compact: true; width: 120px; label: "Load more"; enabled: !root.busy && !root.blocked; clicked => { root.load-more(); } } }
+                        if root.has-more: HorizontalLayout { Rectangle { horizontal-stretch: 1; } Action { compact: true; width: 120px; label: "Load more"; enabled: !root.active-work && !root.blocked; clicked => { root.load-more(); } } }
                         if root.selected-package == "": Muted { text: "Select a package to see its details and available actions."; height: 36px; }
                         if root.selected-package != "": VerticalLayout { spacing: 4px; vertical-stretch: 0;
                             Label { text: root.selected-package; font-size: 18px; font-weight: 700; height: 24px; }
-                            DataRow { height: 28px; first: "Version / architecture"; second: root.selected-version; third: root.selected-arch; }
-                            DataRow { height: 28px; first: "Repository"; second: root.selected-repo; third: root.selected-status == "installed" ? "Installed" : root.selected-status == "not-installed" ? "Available" : root.selected-status; }
-                            Muted { text: root.package-size; height: 22px; overflow: elide; }
-                            Muted { text: "Actions target the package name, not the selected version or architecture. Zypper chooses the package."; wrap: word-wrap; min-height: 28px; }
                             HorizontalLayout { spacing: 8px;
-                                Muted { text: root.session-active ? "Operation mode" : "Operation mode · Unlock administrator for previews"; horizontal-stretch: 1; overflow: elide; }
-                                Action { compact: true; width: 100px; label: "Konsole"; selected: !root.package-live-mode; enabled: !root.active-work && !root.blocked; clicked => { root.package-live-mode = false; } }
+                                Muted { text: root.package-summary; horizontal-stretch: 1; wrap: word-wrap; height: 32px; overflow: elide; }
+                                if root.package-description != "": Action { compact: true; width: 134px; label: root.package-description-open ? "Hide description" : "Read description"; selected: root.package-description-open; clicked => { root.package-description-open = !root.package-description-open; } }
+                            }
+                            if root.package-description-open && root.package-description != "": TextEdit { text: root.package-description; read-only: true; wrap: TextWrap.word-wrap; height: 92px; vertical-stretch: 0; }
+                            DataRow { height: 28px; first: "Version / architecture"; second: root.selected-version; third: root.selected-arch; }
+                            DataRow { height: 28px; first: "Repository / status"; second: root.selected-repo == "@System" || root.selected-repo == "(System Packages)" ? "System packages" : root.selected-repo; third: root.selected-status == "installed" ? "Installed" : root.selected-status == "not-installed" ? "Available" : root.selected-status == "other-version" ? "Other version" : root.selected-status; }
+                            Muted { text: root.package-size; height: 22px; overflow: elide; }
+                            if root.variant-note != "": Muted { text: root.variant-note; wrap: word-wrap; min-height: 24px; }
+                            HorizontalLayout { spacing: 8px;
+                                Rectangle { horizontal-stretch: 1; }
+                                Muted { text: "Run package actions in:"; horizontal-stretch: 0; }
+                                Action { compact: true; width: 140px; label: "Konsole (terminal)"; selected: !root.package-live-mode; enabled: !root.active-work && !root.blocked; clicked => { root.package-live-mode = false; } }
                                 Action { compact: true; width: 205px; label: "Interactive GUI (experimental)"; selected: root.package-live-mode; enabled: !root.active-work && !root.blocked; clicked => { root.package-live-mode = true; } }
                             }
-                            if root.package-live-mode: Muted { text: root.search-partial ? "Incomplete repository results — use Konsole or refresh first." : root.session-active ? "Real changes after approval. Test in a disposable VM only." : "Unlock administrator for real GUI transactions."; color: #e4bf75; wrap: word-wrap; min-height: 24px; }
+                            if root.search-partial || root.package-live-mode || !root.session-active: Muted { text: root.search-partial ? "Refresh repositories before changing packages." : !root.session-active ? "Unlock administrator to use interactive previews and transactions." : "Real changes after approval. Test in a disposable VM only."; color: #e4bf75; wrap: word-wrap; min-height: 24px; }
                             HorizontalLayout { spacing: 6px;
                                 Rectangle { horizontal-stretch: 1; }
                                 Action { compact: true; width: 100px; label: "Lock package"; enabled: !root.blocked && !root.busy; clicked => { root.admin-change("lock-add", root.selected-package, ""); } }
-                                if root.selected-status == "not-installed": Action { compact: true; width: 80px; label: "Install"; enabled: !root.blocked && !root.active-work && (!root.package-live-mode || (root.session-active && !root.search-partial)); selected: true; clicked => { if root.package-live-mode { root.lab-start("live-install", root.selected-package); } else { root.prepare("install", root.selected-package); } } }
-                                if root.selected-status == "installed": Action { compact: true; width: 80px; label: "Reinstall"; enabled: !root.blocked && !root.active-work && (!root.package-live-mode || (root.session-active && !root.search-partial)); clicked => { if root.package-live-mode { root.lab-start("live-reinstall", root.selected-package); } else { root.prepare("reinstall", root.selected-package); } } }
-                                if root.selected-status == "installed": Action { compact: true; width: 80px; label: "Remove"; enabled: !root.blocked && !root.active-work && (!root.package-live-mode || (root.session-active && !root.search-partial)); clicked => { if root.package-live-mode { root.lab-start("live-remove", root.selected-package); } else { root.prepare("remove", root.selected-package); } } }
-                                if root.selected-status == "not-installed": Action { compact: true; width: 112px; label: "Preview install"; selected: true; enabled: root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("install", root.selected-package); } }
-                                if root.selected-status == "installed": Action { compact: true; width: 112px; label: "Preview reinstall"; enabled: root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("reinstall", root.selected-package); } }
-                                if root.selected-status == "installed": Action { compact: true; width: 111px; label: "Preview remove"; enabled: root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("remove", root.selected-package); } }
+                                if root.variant-mode != "": Action { compact: true; width: 92px; label: root.variant-label; enabled: !root.blocked && !root.active-work && !root.search-partial && (!root.package-live-mode || root.session-active); selected: true; clicked => { if root.package-live-mode { root.lab-start("live-" + root.variant-mode, root.variant-target); } else { root.prepare(root.variant-mode, root.variant-target); } } }
+                                if root.variant-remove != "": Action { compact: true; width: 80px; label: "Remove"; enabled: !root.blocked && !root.active-work && !root.search-partial && (!root.package-live-mode || root.session-active); clicked => { if root.package-live-mode { root.lab-start("live-variant-remove", root.variant-remove); } else { root.prepare("variant-remove", root.variant-remove); } } }
+                                if root.variant-mode != "": Action { compact: true; width: 131px; label: "Preview " + root.variant-label; enabled: root.session-active && !root.active-work && !root.blocked && !root.search-partial; clicked => { root.lab-start(root.variant-mode, root.variant-target); } }
+                                if root.variant-remove != "": Action { compact: true; width: 111px; label: "Preview remove"; enabled: root.session-active && !root.active-work && !root.blocked && !root.search-partial; clicked => { root.lab-start("variant-remove", root.variant-remove); } }
                             }
                         }
                     }
@@ -497,10 +540,19 @@ export component MainWindow inherits Window {
                         Label { text: "Check for planned package changes before updating."; height: 32px; }
                         Muted { text: root.session-active ? "Interactive preview and experimental real updates are available. Konsole remains the standard alternative." : root.session-available ? "Unlock administrator above to use the interactive preview, or use the standard preview." : "Install the optional administrator helper to enable interactive previews."; wrap: word-wrap; min-height: 44px; }
                         HorizontalLayout { spacing: 8px;
-                            Action { label: "Refresh repositories"; width: 190px; enabled: !root.active-work && !root.blocked; clicked => { root.refresh-repositories(); } }
+                            Action { label: "Refresh repositories"; width: 190px; enabled: !root.active-work && !root.blocked; clicked => { root.refresh-repositories(false); } }
                             Action { label: "Interactive preview"; width: 200px; selected: true; enabled: root.update-verb != "" && root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("update", ""); } }
                             Action { label: "Standard preview"; width: 180px; enabled: root.update-verb != "" && !root.active-work && !root.blocked; clicked => { root.prepare("update", ""); } }
                             Rectangle { horizontal-stretch: 1; }
+                        }
+                        if root.refresh-failed: VerticalLayout { spacing: 4px;
+                            Muted { text: "Refresh incomplete. Review details. If Zypper needs a trust decision, retry in Konsole and verify the key before accepting."; color: #e4bf75; wrap: word-wrap; min-height: 30px; }
+                            HorizontalLayout { spacing: 8px;
+                                Action { compact: true; width: 110px; label: root.refresh-details-open ? "Hide details" : "Show details"; clicked => { root.refresh-details-open = !root.refresh-details-open; } }
+                                Action { compact: true; width: 165px; label: "Refresh in Konsole"; enabled: !root.active-work && !root.blocked; clicked => { root.refresh-repositories(true); } }
+                                Rectangle { horizontal-stretch: 1; }
+                            }
+                            if root.refresh-details-open: TextEdit { text: root.refresh-details; read-only: true; wrap: TextWrap.word-wrap; height: 100px; }
                         }
                         Muted { text: root.update-verb == "" ? "Unsupported distribution — automatic update commands are disabled." : "Experimental real update (VM only) — cached repositories, explicit approval; no forced Stop after approval. Command: zypper " + root.update-verb; color: #e4bf75; wrap: word-wrap; min-height: 44px; }
                         Action { label: root.update-verb == "dup" ? "Interactive distribution upgrade (experimental)" : "Interactive system update (experimental)"; width: 390px; enabled: root.update-verb != "" && root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("live-update", ""); } }
@@ -623,7 +675,7 @@ export component MainWindow inherits Window {
                         Rectangle { height: 1px; background: Theme.border; }
                         Label { text: "Administrator session"; font-size: 18px; font-weight: 700; height: 24px; }
                         Muted { text: root.session-available ? "Optional session for previews, protected history, package locks and repository changes. Expires after 5 minutes of inactivity. Package transactions in Konsole still require authentication." : "Optional administrator helper is not installed. Standard authentication remains available."; wrap: word-wrap; min-height: 54px; }
-                        Muted { text: root.session-active ? "Administrator helper verified: LAB9 / 2.0.0-beta.3" : "Required helper: LAB9 / 2.0.0-beta.3 (verified when unlocked)."; wrap: word-wrap; min-height: 24px; }
+                        Muted { text: root.session-active ? "Administrator helper verified: LAB10 / 2.0.0-rc.1" : "Required helper: LAB10 / 2.0.0-rc.1 (verified when unlocked)."; wrap: word-wrap; min-height: 24px; }
                         HorizontalLayout { spacing: 8px;
                             Label { text: "Developer test tools"; horizontal-stretch: 1; }
                             Action { compact: true; width: 100px; label: root.developer-mode ? "Hide" : "Show"; selected: root.developer-mode; clicked => { root.developer-mode = !root.developer-mode; } }
