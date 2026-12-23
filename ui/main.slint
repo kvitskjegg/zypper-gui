@@ -143,7 +143,7 @@ export component MainWindow inherits Window {
     in property <string> overview-updates: "Not checked";
     in-out property <bool> technical: false;
     in-out property <int> review-category: 0;
-    in property <[string]> review-lists: ["", "", ""];
+    in property <[string]> review-lists: ["", "", "", ""];
     in property <string> review-message: "Checking planned changes…";
     in property <string> review-guidance: "";
     in property <bool> review-empty: false;
@@ -188,6 +188,10 @@ export component MainWindow inherits Window {
     in property <string> rpm-arch: "—";
     in property <string> rpm-size: "—";
     in property <string> rpm-signature: "Not checked";
+    in property <string> rpm-signature-details: "";
+    in-out property <bool> rpm-details-open: false;
+    in-out property <string> output-copy-status: "";
+    callback copy-output(string);
     in property <string> rpm-compat: "Not checked";
     in property <string> rpm-installed: "Not checked";
     in property <string> rpm-requires: "";
@@ -259,7 +263,10 @@ export component MainWindow inherits Window {
                 Image { source: @image-url("../assets/zypper-gui.svg"); width: 24px; }
                 Label { text: "zypper-gui"; font-weight: 700; horizontal-stretch: 1; }
                 Muted { text: root.system-info; horizontal-stretch: 1; overflow: elide; }
-                if root.session-available: Action { width: 220px; label: root.session-busy ? "Authenticating…" : root.session-active ? "Lock administrator" : "Unlock administrator"; selected: root.session-active; enabled: !root.lab-running && !root.active-work && !root.session-busy; clicked => { root.toggle-session(); } }
+                if root.session-available: HorizontalLayout { spacing: 8px;
+                    if root.session-active && !root.session-busy: Label { text: "● Administrator active"; color: Theme.success; }
+                    Action { width: root.session-active && !root.session-busy ? 100px : 220px; label: root.session-busy ? "Authenticating…" : root.session-active ? "Lock" : "Unlock administrator"; selected: root.session-active; enabled: !root.lab-running && !root.active-work && !root.session-busy; clicked => { root.toggle-session(); } }
+                }
 
             }
         }
@@ -268,10 +275,10 @@ export component MainWindow inherits Window {
             Rectangle { width: 210px; background: Theme.sidebar;
                 VerticalLayout { padding: 12px; spacing: 8px;
                     Muted { text: "SOFTWARE"; height: 30px; }
-                    Action { label: "⌂  Overview"; navigation: true; selected: root.page == 8; enabled: !root.navigation-blocked; clicked => { if root.lab-open { root.lab-stop(); } if root.review-open { root.cancel-changes(); } root.page = 8; root.refresh-overview(); } }
+                    Action { label: "⌂  Overview"; navigation: true; selected: root.page == 8; enabled: !root.navigation-blocked; clicked => { if root.lab-open { root.lab-stop(); } if root.review-open { root.cancel-changes(); } root.rpm-details-open = false; root.page = 8; root.refresh-overview(); } }
                     for name[i] in ["Updates", "Packages", "Local RPM", "System check", "Repositories", "Package locks", "Package history", "Settings"]: VerticalLayout { spacing: 8px;
                         if i == 4: Muted { text: "ADMINISTRATION"; height: 32px; }
-                        Action { label: ["↻  Updates", "▣  Packages", "↓  Local RPM", "✓  System check", "▤  Repositories", "⊙  Package locks", "≡  Package history", "⚙  Settings"][i]; navigation: true; enabled: !root.navigation-blocked; selected: root.page == i; clicked => { if root.lab-open { root.lab-stop(); } if root.review-open { root.cancel-changes(); } root.page = i; if i == 1 && !root.packages-loaded && !root.busy { root.search(root.query, root.package-filter); } if i == 6 { root.read-history(false); } if i == 4 || i == 5 { root.admin-target = ""; root.admin-value = ""; root.admin-detail = "Select a row for details."; root.load-admin(i, root.all-repos); } } }
+                        Action { label: ["↻  Updates", "▣  Packages", "↓  Local RPM", "✓  System check", "▤  Repositories", "⊙  Package locks", "≡  Package history", "⚙  Settings"][i]; navigation: true; enabled: !root.navigation-blocked; selected: root.page == i; clicked => { if root.lab-open { root.lab-stop(); } if root.review-open { root.cancel-changes(); } root.rpm-details-open = false; root.page = i; if i == 1 && !root.packages-loaded && !root.busy { root.search(root.query, root.package-filter); } if i == 6 { root.read-history(false); } if i == 4 || i == 5 { root.admin-target = ""; root.admin-value = ""; root.admin-detail = "Select a row for details."; root.load-admin(i, root.all-repos); } } }
                     }
                     Rectangle { vertical-stretch: 1; }
                     Image { source: @image-url("../assets/zypper-gui.svg"); height: 64px; }
@@ -279,9 +286,21 @@ export component MainWindow inherits Window {
                 }
             }
             Rectangle { width: 1px; background: Theme.border; }
-            if root.lab-open: VerticalLayout { horizontal-stretch: 1; vertical-stretch: 1; padding: 20px; spacing: 8px;
-                Label { text: root.lab-real ? (root.page == 0 ? (root.update-verb == "dup" ? "Distribution upgrade — real transaction" : "System update — real transaction") : root.page == 1 ? "Packages — real transaction" : root.page == 3 ? "System check — real transaction" : root.page == 2 ? "Local RPM — real transaction" : "Experimental real package transaction") : root.page == 0 ? "System updates — interactive preview" : root.page == 3 ? "System check — interactive preview" : root.page == 1 ? "Packages — interactive preview" : root.page == 2 ? "Local RPM — interactive preview" : "Interactive Zypper lab"; font-size: 26px; font-weight: 700; height: 36px; }
-                Muted { text: root.lab-real ? "REAL changes — experimental; use a disposable test VM" : root.lab-demo ? "Simulation only — no system commands" : root.page == 7 ? "Authenticated experimental dry-run — cached repositories only" : "Dry-run only — cached repositories; no package changes"; wrap: word-wrap; min-height: 28px; }
+            if (root.lab-open && root.lab-details) || (root.review-open && !root.review-admin && root.technical) || (!root.lab-open && !root.review-open && root.page == 2 && root.rpm-details-open): VerticalLayout {
+                horizontal-stretch: 1; vertical-stretch: 1; padding: 20px; spacing: 12px;
+                Label { text: root.lab-open ? "Transaction output" : root.review-open ? "Zypper output" : "RPM signature details"; font-size: 26px; font-weight: 700; height: 36px; }
+                if root.lab-open && root.lab-waiting: Muted { text: "Return to the transaction to answer Zypper."; color: #e4bf75; wrap: word-wrap; }
+                TextEdit { text: root.lab-open ? root.lab-log : root.review-open ? root.review-text : root.rpm-signature-details; read-only: true; font-family: "monospace"; font-size: 14px; wrap: TextWrap.word-wrap; min-height: 100px; vertical-stretch: 1; }
+                if root.lab-open && root.lab-log-status != "": Muted { text: root.lab-log-status; wrap: word-wrap; }
+                HorizontalLayout { spacing: 8px;
+                    Action { width: 140px; label: "Copy output"; clicked => { root.copy-output(root.lab-open ? root.lab-log : root.review-open ? root.review-text : root.rpm-signature-details); } }
+                    Muted { text: root.output-copy-status; horizontal-stretch: 1; wrap: word-wrap; }
+                    Action { width: 110px; label: "Back"; clicked => { root.lab-details = false; root.technical = false; root.rpm-details-open = false; root.output-copy-status = ""; } }
+                }
+            }
+            if root.lab-open && !root.lab-details: VerticalLayout { horizontal-stretch: 1; vertical-stretch: 1; padding: 20px; spacing: 8px;
+                Label { text: root.lab-real ? (root.page == 0 ? (root.update-verb == "dup" ? "Distribution upgrade — real transaction" : "System update — real transaction") : root.page == 1 ? "Package changes" : root.page == 3 ? "System check — real transaction" : root.page == 2 ? "Local RPM installation" : "Experimental real package transaction") : root.page == 0 ? "System updates — interactive preview" : root.page == 3 ? "System check — interactive preview" : root.page == 1 ? "Packages — interactive preview" : root.page == 2 ? "Local RPM — interactive preview" : "Interactive Zypper lab"; font-size: 26px; font-weight: 700; height: 36px; }
+                Muted { text: root.lab-real ? "System changes — experimental; test in a disposable VM." : root.lab-demo ? "Simulation only — no system commands" : root.page == 7 ? "Authenticated experimental dry-run — cached repositories only" : "Dry-run only — cached repositories; no package changes"; wrap: word-wrap; min-height: 28px; }
                 if root.lab-real || root.page == 1 || root.page == 2: Muted { text: root.lab-operation + ((root.lab-kind == "rpm" || root.lab-kind == "live-rpm") ? " · " + root.lab-target : ""); wrap: word-wrap; min-height: 28px; }
                 if root.lab-staged != "": Muted { text: "Verified staged RPM: " + root.lab-staged; wrap: word-wrap; min-height: 42px; }
                 if root.lab-kind == "reinstall" || root.lab-kind == "live-reinstall": Muted { text: "Forced reinstall by package name; Zypper may choose a different version."; wrap: word-wrap; min-height: 28px; }
@@ -298,10 +317,9 @@ export component MainWindow inherits Window {
                     Muted { text: "Download: " + root.lab-download + (root.lab-real ? "  •  Real transaction" : "  •  Dry-run only"); height: 24px; }
                     if root.lab-other-detail != "": Muted { text: root.lab-other-detail; wrap: word-wrap; min-height: 26px; }
                     TextEdit { text: root.lab-summary[root.lab-category]; read-only: true; wrap: TextWrap.word-wrap; min-height: 100px; preferred-height: 100px; vertical-stretch: 1; }
-                    Muted { text: root.lab-real ? (root.lab-running ? "Review all planned changes. Approval permits real changes." : "Last reported plan — check Package history for actual changes.") : root.lab-running ? "Review the planned changes. No packages will actually be changed." : "Last reported plan — no package changes were performed."; wrap: word-wrap; }
+                    Muted { text: root.lab-real ? (root.lab-running ? "Review the changes before applying them to your system." : "Last reported plan — check Package history for actual changes.") : root.lab-running ? "Review the planned changes. No packages will actually be changed." : "Last reported plan — no package changes were performed."; wrap: word-wrap; }
                 }
                 if !root.lab-has-summary || root.lab-title != "Confirm planned changes": TextEdit { text: root.lab-text; read-only: true; wrap: TextWrap.word-wrap; min-height: 72px; preferred-height: 72px; vertical-stretch: 1; }
-                if root.lab-has-summary && root.lab-title == "Confirm planned changes" && root.lab-details: TextEdit { text: root.lab-text; read-only: true; wrap: TextWrap.word-wrap; min-height: 80px; vertical-stretch: 1; }
                 if root.lab-waiting && root.lab-options.length > 0: ScrollView { content-width: self.width; height: root.lab-title == "Confirm planned changes" ? min(180px, max(92px, root.lab-options.length * 46px)) : 180px; vertical-stretch: 0;
                     VerticalLayout { spacing: 6px; alignment: start;
                         for opt[i] in root.lab-options: Rectangle {
@@ -323,28 +341,28 @@ export component MainWindow inherits Window {
                 }
                 if root.lab-real && !root.lab-running && root.restart-recommended: Label { text: "Restart recommended — save your work and restart when convenient."; color: #e4bf75; wrap: word-wrap; min-height: 32px; }
                 if root.lab-log-status != "": Muted { text: root.lab-log-status; wrap: word-wrap; min-height: 24px; }
-                if root.lab-details: TextEdit { text: root.lab-log; read-only: true; wrap: TextWrap.word-wrap; min-height: 100px; vertical-stretch: 1; }
                 if !root.lab-running && !root.lab-real && root.page < 4: Muted { text: "To make real changes, start a separate standard preview. Preview choices are not transferred; Zypper will ask again in Konsole."; wrap: word-wrap; min-height: 34px; }
                 HorizontalLayout { spacing: 8px;
-                    Action { compact: true; width: 142px; label: root.lab-details ? "Hide raw output" : "Show raw output"; clicked => { root.lab-details = !root.lab-details; } }
+                    Action { compact: true; width: 142px; label: "Show raw output"; clicked => { root.output-copy-status = ""; root.lab-details = true; } }
                     if root.lab-real && !root.lab-running && root.lab-log-available: Action { compact: true; width: 160px; label: "Read transaction log"; enabled: root.session-active && !root.active-work; clicked => { root.read-transaction-log(); } }
                     if !root.lab-running && !root.lab-real && root.page < 4: Action { compact: true; width: 150px; label: "Standard preview"; enabled: !root.active-work && !root.blocked; clicked => { root.lab-stop(); root.prepare(root.lab-kind, root.lab-target); } }
                     Rectangle { horizontal-stretch: 1; }
                     Action { compact: true; width: 100px; label: root.lab-running ? "Stop" : root.page == 7 ? "Close test" : "Back"; enabled: root.lab-title != "Stopping preview…" && (!root.lab-running || !root.lab-committed); clicked => { root.lab-stop(); } }
-                    if root.lab-waiting && root.lab-options.length > 0: Action { compact: true; width: 160px; label: root.lab-title == "Confirm planned changes" ? (root.lab-real ? "Confirm real choice" : "Confirm selection") : root.lab-title == "License agreement" ? "Confirm license choice" : root.lab-real ? "Confirm choice" : "Continue preview"; selected: true; enabled: root.lab-selected >= 0; clicked => { root.lab-answer(); } }
+                    if root.lab-waiting && root.lab-options.length > 0: Action { compact: true; width: 160px; label: root.lab-title == "Confirm planned changes" ? (root.lab-real ? "Confirm selection" : "Confirm selection") : root.lab-title == "License agreement" ? "Confirm license choice" : root.lab-real ? "Confirm choice" : "Continue preview"; selected: true; enabled: root.lab-selected >= 0; clicked => { root.lab-answer(); } }
                 }
             }
-            if root.review-open && !root.review-admin: VerticalLayout {
+            if root.review-open && !root.review-admin && !root.technical: VerticalLayout {
                 horizontal-stretch: 1; vertical-stretch: 1; padding: 20px; spacing: 8px;
                 Label { text: root.headings[root.page]; font-size: 26px; font-weight: 700; height: 34px; }
                 Label { text: root.review-message; font-size: 23px; font-weight: 700; height: 36px; color: root.review-completed ? (root.status-kind == 1 ? Theme.success : #e4bf75) : root.review-empty || root.review-ok ? Theme.success : root.review-conflict || root.review-license ? #e4bf75 : root.change-busy ? Theme.accent : #ed7777; }
                 if (root.review-ok || root.review-license) && !root.review-empty && root.page < 4: HorizontalLayout { spacing: 8px; height: 52px;
-                    for card[i] in ["Updates", "New packages", "Removals"]: Action { label: [root.review-upgrades, root.review-new, root.review-removals][i] + "  " + card + "  ›"; selected: root.review-category == i; clicked => { root.review-category = i; } }
+                    Action { label: "All changes"; selected: root.review-category == 0; clicked => { root.review-category = 0; } }
+                    for card[i] in ["Updates", "New packages", "Removals"]: Action { label: [root.review-upgrades, root.review-new, root.review-removals][i] + "  " + card; selected: root.review-category == i + 1; clicked => { root.review-category = i + 1; } }
                 }
                 if (root.review-ok || root.review-license) && !root.review-empty && root.page < 4: Muted { text: "Download: " + root.review-download + "     |     Disk space change: " + root.review-disk; height: 24px; }
                 if root.review-warning: Label { text: "Some file conflicts can only be checked after downloading the packages."; wrap: word-wrap; min-height: 28px; }
                 if (root.review-ok || root.review-license) && !root.review-empty && root.page < 4: VerticalLayout { vertical-stretch: 1; spacing: 4px;
-                    Label { text: ["Packages to update", "New packages", "Packages to remove"][root.review-category]; font-weight: 700; height: 24px; }
+                    Label { text: ["Reported changes", "Packages to update", "New packages", "Packages to remove"][root.review-category]; font-weight: 700; height: 24px; }
                     TextEdit { text: root.review-lists[root.review-category]; read-only: true; wrap: TextWrap.word-wrap; vertical-stretch: 1; min-height: 60px; }
                 }
                 if root.change-busy: Rectangle { height: 130px; horizontal-stretch: 1;
@@ -358,14 +376,14 @@ export component MainWindow inherits Window {
                 }
                 if root.review-package != "": Label { text: root.review-package; wrap: word-wrap; min-height: 32px; }
                 if root.review-completed && root.restart-recommended: Label { text: "Restart recommended — save your work and restart from the desktop menu."; color: #e4bf75; wrap: word-wrap; min-height: 44px; }
+                if root.page == 2 && !root.review-completed && root.rpm-path != "" && root.rpm-signature != "Signature check passed": Label { text: "Signature not verified. Verify the source and signing key before approving in Konsole."; color: #e4bf75; wrap: word-wrap; min-height: 32px; }
                 Label { text: root.review-guidance; wrap: word-wrap; min-height: 42px; }
                 HorizontalLayout { spacing: 8px; height: 38px;
-                    Action { label: root.technical ? "Hide technical details" : "Show technical details"; width: 195px; clicked => { root.technical = !root.technical; } }
+                    Action { label: "Show technical details"; width: 195px; clicked => { root.output-copy-status = ""; root.technical = true; } }
                     Action { label: root.show-details ? "Hide command" : "Show Zypper command"; width: 190px; clicked => { root.show-details = !root.show-details; } }
                     Rectangle { horizontal-stretch: 1; }
                 }
                 if root.show-details: TextEdit { text: root.review-command; read-only: true; height: 48px; wrap: TextWrap.word-wrap; }
-                if root.technical: TextEdit { text: root.review-text; read-only: true; font-family: "monospace"; font-size: 13px; wrap: TextWrap.word-wrap; vertical-stretch: 1; min-height: 80px; }
                 if !root.technical && (root.review-empty || (!root.review-ok && !root.review-license)): Rectangle { vertical-stretch: 1; }
                 HorizontalLayout { spacing: 8px; height: 38px;
                     Rectangle { horizontal-stretch: 1; }
@@ -437,10 +455,10 @@ export component MainWindow inherits Window {
                             HorizontalLayout { spacing: 8px;
                                 Rectangle { horizontal-stretch: 1; }
                                 Muted { text: "Run package actions in:"; horizontal-stretch: 0; }
-                                Action { compact: true; width: 140px; label: "Konsole (terminal)"; selected: !root.package-live-mode; enabled: !root.active-work && !root.blocked; clicked => { root.package-live-mode = false; } }
-                                Action { compact: true; width: 205px; label: "Interactive GUI (experimental)"; selected: root.package-live-mode; enabled: !root.active-work && !root.blocked; clicked => { root.package-live-mode = true; } }
+                                Action { compact: true; width: 140px; label: "Terminal (Konsole)"; selected: !root.package-live-mode; enabled: !root.active-work && !root.blocked; clicked => { root.package-live-mode = false; } }
+                                Action { compact: true; width: 205px; label: "GUI (experimental)"; selected: root.package-live-mode; enabled: !root.active-work && !root.blocked; clicked => { root.package-live-mode = true; } }
                             }
-                            if root.search-partial || root.package-live-mode || !root.session-active: Muted { text: root.search-partial ? "Refresh repositories before changing packages." : !root.session-active ? "Unlock administrator to use interactive previews and transactions." : "Real changes after approval. Test in a disposable VM only."; color: #e4bf75; wrap: word-wrap; min-height: 24px; }
+                            if root.search-partial || root.package-live-mode || !root.session-active: Muted { text: root.search-partial ? "Refresh repositories before changing packages." : !root.session-active ? "Unlock administrator to use interactive previews and transactions." : "Changes require confirmation. Experimental — test in a disposable VM."; color: #e4bf75; wrap: word-wrap; min-height: 24px; }
                             HorizontalLayout { spacing: 6px;
                                 Rectangle { horizontal-stretch: 1; }
                                 Action { compact: true; width: 100px; label: "Lock package"; enabled: !root.blocked && !root.busy; clicked => { root.admin-change("lock-add", root.selected-package, ""); } }
@@ -512,7 +530,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.lab-open && !root.review-open && root.page != 1 && root.page != 4: ScrollView { horizontal-stretch: 1; content-width: self.width;
+            if !root.lab-open && !root.review-open && root.page != 1 && root.page != 4 && !(root.page == 2 && root.rpm-details-open): ScrollView { horizontal-stretch: 1; content-width: self.width;
                 VerticalLayout { padding: 28px; spacing: 12px; alignment: start;
                     Label { text: root.pages[root.page]; color: Theme.accent; font-size: 12px; height: 20px; }
                     Label { text: root.headings[root.page]; font-size: 30px; font-weight: 700; height: 40px; }
@@ -554,7 +572,7 @@ export component MainWindow inherits Window {
                             }
                             if root.refresh-details-open: TextEdit { text: root.refresh-details; read-only: true; wrap: TextWrap.word-wrap; height: 100px; }
                         }
-                        Muted { text: root.update-verb == "" ? "Unsupported distribution — automatic update commands are disabled." : "Experimental real update (VM only) — cached repositories, explicit approval; no forced Stop after approval. Command: zypper " + root.update-verb; color: #e4bf75; wrap: word-wrap; min-height: 44px; }
+                        Muted { text: root.update-verb == "" ? "Unsupported distribution — automatic update commands are disabled." : "Experimental — test in a disposable VM. Review changes before confirming. Command: zypper " + root.update-verb; color: #e4bf75; wrap: word-wrap; min-height: 44px; }
                         Action { label: root.update-verb == "dup" ? "Interactive distribution upgrade (experimental)" : "Interactive system update (experimental)"; width: 390px; enabled: root.update-verb != "" && root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("live-update", ""); } }
                         if root.flatpak-present && root.flatpak-enabled: VerticalLayout { spacing: 8px;
                             Label { text: "Flatpak applications"; font-weight: 700; height: 32px; }
@@ -576,10 +594,14 @@ export component MainWindow inherits Window {
                         }
                         if root.rpm-path != "": HorizontalLayout { spacing: 8px;
                             Action { label: "Interactive preview"; width: 200px; selected: true; enabled: root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("rpm", root.rpm-path); } }
-                            Action { label: "Review installation"; width: 180px; enabled: !root.blocked && !root.rpm-busy; clicked => { root.prepare("rpm", root.rpm-path); } }
+                            Action { label: "Preview for Konsole"; width: 180px; enabled: !root.blocked && !root.rpm-busy; clicked => { root.prepare("rpm", root.rpm-path); } }
                         }
-                        if root.rpm-path != "": Action { label: "Interactive install (experimental)"; width: 300px; enabled: root.session-active && !root.active-work && !root.blocked && root.rpm-sha256 != "" && root.rpm-signature == "Signature check passed"; clicked => { root.lab-start("live-rpm", root.rpm-path); } }
-                        if root.rpm-path != "": Muted { text: "Experimental VM-only install requires a trusted signature and a matching SHA-256. Unsigned or untrusted RPMs must be reviewed separately in Konsole."; color: #e4bf75; wrap: word-wrap; min-height: 36px; }
+                        if root.rpm-path != "": Action { label: "Install in GUI (experimental)"; width: 300px; enabled: root.session-active && !root.active-work && !root.blocked && root.rpm-sha256 != "" && root.rpm-signature == "Signature check passed"; clicked => { root.lab-start("live-rpm", root.rpm-path); } }
+                        if root.rpm-path != "": VerticalLayout { spacing: 4px;
+                            Label { text: "Signature: " + root.rpm-signature; color: root.rpm-signature == "Signature check passed" ? Theme.success : #e4bf75; wrap: word-wrap; min-height: 24px; }
+                            Muted { text: root.rpm-signature != "Signature check passed" ? "GUI installation is blocked because the RPM signature could not be verified. Verify the source and signing key before installing. Konsole allows separate review." : !root.session-active ? "Unlock administrator to install in the GUI." : root.rpm-sha256 == "" ? "File checksum unavailable. Choose the RPM again." : "GUI installation requires confirmation. Experimental — test in a disposable VM."; color: #e4bf75; wrap: word-wrap; min-height: 42px; }
+                            Action { width: 190px; label: "Show signature details"; clicked => { root.output-copy-status = ""; root.rpm-details-open = true; } }
+                        }
                         Label { text: "Package details"; font-weight: 700; height: 26px; }
                         DataRow { first: root.rpm-name; second: root.rpm-version + " / " + root.rpm-arch; third: root.rpm-size; }
                         if root.rpm-sha256 != "": Muted { text: "SHA-256: " + root.rpm-sha256; wrap: word-wrap; min-height: 32px; }
@@ -600,7 +622,7 @@ export component MainWindow inherits Window {
                             Action { label: "Standard preview"; width: 180px; enabled: !root.active-work && !root.blocked; clicked => { root.prepare("verify", ""); } }
                             Rectangle { horizontal-stretch: 1; }
                         }
-                        Muted { text: "Experimental repair — use a disposable test VM. Zypper may install or remove packages to resolve dependencies. Review every change before approving."; color: #e4bf75; wrap: word-wrap; min-height: 44px; }
+                        Muted { text: "Repair may install or remove packages. Review changes before confirming. Experimental — test in a disposable VM."; color: #e4bf75; wrap: word-wrap; min-height: 44px; }
                         HorizontalLayout { spacing: 8px;
                             Action { label: "Interactive repair (experimental)"; width: 300px; enabled: root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("live-verify", ""); } }
                             Rectangle { horizontal-stretch: 1; }
@@ -675,7 +697,7 @@ export component MainWindow inherits Window {
                         Rectangle { height: 1px; background: Theme.border; }
                         Label { text: "Administrator session"; font-size: 18px; font-weight: 700; height: 24px; }
                         Muted { text: root.session-available ? "Optional session for previews, protected history, package locks and repository changes. Expires after 5 minutes of inactivity. Package transactions in Konsole still require authentication." : "Optional administrator helper is not installed. Standard authentication remains available."; wrap: word-wrap; min-height: 54px; }
-                        Muted { text: root.session-active ? "Administrator helper verified: LAB10 / 2.0.0-rc.1" : "Required helper: LAB10 / 2.0.0-rc.1 (verified when unlocked)."; wrap: word-wrap; min-height: 24px; }
+                        Muted { text: root.session-active ? "Administrator helper verified: LAB10 / 2.0.0-rc.2" : "Required helper: LAB10 / 2.0.0-rc.2 (verified when unlocked)."; wrap: word-wrap; min-height: 24px; }
                         HorizontalLayout { spacing: 8px;
                             Label { text: "Developer test tools"; horizontal-stretch: 1; }
                             Action { compact: true; width: 100px; label: root.developer-mode ? "Hide" : "Show"; selected: root.developer-mode; clicked => { root.developer-mode = !root.developer-mode; } }

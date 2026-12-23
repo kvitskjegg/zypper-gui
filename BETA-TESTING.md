@@ -1,8 +1,8 @@
-# RC1 acceptance checklist
+# RC2 acceptance checklist
 
-Use a disposable snapshot-backed openSUSE VM. Keep Beta 3 and its matching helper available for rollback.
+Use a disposable snapshot-backed openSUSE VM. Keep RC1 and its matching helper available for rollback.
 
-- Build with cargo test and cargo run --release. Reinstall the exact RC1 administrator helper and verify LAB10 / 2.0.0-rc.1.
+- Build with cargo test and cargo run --release. Reinstall the exact RC2 administrator helper and verify LAB10 / 2.0.0-rc.2.
 - Verify Tumbleweed and Slowroll use dup, Leap uses up, and unknown distribution IDs are refused. Test on each distribution; simulation alone is insufficient.
 - Exercise preview, Stop before approval, normal cancel, admin expiry and session reuse.
 - Install, reinstall and remove a nonessential repository package. Verify package history and RPM state.
@@ -43,3 +43,9 @@ RC1 development checks (package list):
 - Test the new LAB10 helper, rejection of mismatched old helpers, and invalid variant requests. No automatic trust, license acceptance or transaction confirmation.
 
 - Select 0ad, plocate and a library/data package. Compare summary and full description with the selected Zypper info record; no metadata from a different edition/architecture/repository should be shown. Test missing descriptions, rapid row selection, and opening/closing the longer description at minimum window size. Install and preview actions must remain accessible.
+
+RC2 usability checks:
+- Check administrator active status and Lock, including expiry and cancelled authentication.
+- Inspect a local RPM with a missing signing key: GUI install must remain disabled; signature output must explain why. Test trusted, digest-only and failed verification cases. Do not bypass verification.
+- Review a newly installed RPM: the initial reported changes view must list new packages without requiring a tab click. Unreported categories are not silently treated as zero.
+- Open technical details, copy output, and return to the review without losing the pending action. Repeat with interactive output while waiting for an answer and after completion; confirm that Back returns to the transaction rather than approving or cancelling it.

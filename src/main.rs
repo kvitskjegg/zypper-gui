@@ -84,7 +84,7 @@ fn set_review_summary(app: &MainWindow, text: &str) {
     app.set_review_removals(s.removals.into());
     app.set_review_download(s.download.into());
     app.set_review_disk(s.disk.into());
-    let lists = review_summary::package_lists(text).into_iter().map(slint::SharedString::from).collect::<Vec<_>>();
+    let lists = review_summary::review_lists(text).into_iter().map(slint::SharedString::from).collect::<Vec<_>>();
     app.set_review_lists(ModelRc::from(Rc::new(VecModel::from(lists))));
 }
 fn display_history(app: &MainWindow, rows: &[[String; 4]], query: &str) {
@@ -405,11 +405,32 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     let weak = app.as_weak();
+    app.on_copy_output(move |output| {
+        let Some(app) = weak.upgrade() else { return; };
+        let output = output.to_string();
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let clipboard = |cmd: &str, args: &[&str]| -> std::io::Result<bool> {
+                let mut child = std::process::Command::new(cmd).args(args).stdin(std::process::Stdio::piped()).spawn()?;
+                let written = child.stdin.take().unwrap().write_all(output.as_bytes());
+                let status = child.wait()?;
+                written?;
+                Ok(status.success())
+            };
+            let copied = clipboard("wl-copy", &[]).unwrap_or(false) ||
+                clipboard("xclip", &["-selection", "clipboard"]).unwrap_or(false);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                app.set_output_copy_status(if copied { "Output copied".into() } else { "Clipboard unavailable — select text and press Ctrl+C.".into() });
+            });
+        });
+    });
+    let weak = app.as_weak();
     app.on_clear_rpm(move || {
         if let Some(app) = weak.upgrade() {
             app.set_rpm_sha256("".into()); app.set_rpm_path("".into()); app.set_rpm_name("No RPM selected".into());
             app.set_rpm_version("—".into()); app.set_rpm_arch("—".into()); app.set_rpm_size("—".into());
-            app.set_rpm_signature("Not checked".into()); app.set_rpm_compat("Not checked".into());
+            app.set_rpm_signature("Not checked".into()); app.set_rpm_signature_details("".into()); app.set_rpm_details_open(false); app.set_rpm_compat("Not checked".into());
             app.set_rpm_installed("Not checked".into()); app.set_rpm_requires("".into());
             app.set_rpm_status("Choose a local RPM to inspect.".into());
         }
@@ -428,7 +449,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     Ok(Some(r)) => {
                         app.set_rpm_sha256(r.sha256.into()); app.set_rpm_path(r.path.into()); app.set_rpm_name(r.name.into());
                         app.set_rpm_version(r.version.into()); app.set_rpm_arch(r.arch.into()); app.set_rpm_size(r.size.into());
-                        app.set_rpm_signature(r.signature.into()); app.set_rpm_compat(r.compat.into());
+                        app.set_rpm_signature(r.signature.into()); app.set_rpm_signature_details(r.signature_details.into()); app.set_rpm_details_open(false); app.set_rpm_compat(r.compat.into());
                         app.set_rpm_installed(r.installed.into()); app.set_rpm_requires(r.requires.into());
                         app.set_rpm_status("RPM inspected — no changes made".into());
                     }
@@ -597,7 +618,7 @@ fn main() -> Result<(), slint::PlatformError> {
         *p.borrow_mut() = Some(change.clone());
         app.set_change_busy(true); app.set_review_open(true); app.set_review_ok(false); app.set_review_conflict(false);
         app.set_review_completed(false); app.set_review_package(if kind == "rpm" { format!("{} · RPM: {} · Installed: {}", app.get_rpm_name(), app.get_rpm_version(), app.get_rpm_installed()).into() } else { "".into() }); app.set_review_admin(false); app.set_show_details(false); app.set_technical(false); app.set_review_category(0); app.set_review_empty(false); app.set_review_license(false); app.set_review_warning(false); app.set_review_message("Checking planned changes…".into()); app.set_review_guidance("Zypper is checking the planned changes. No packages are being installed.".into()); app.set_review_command(change.command().into());
-        app.set_review_title(change.label.clone().into()); app.set_review_action(change.action.clone().into());
+        app.set_review_title(change.label.clone().into()); app.set_review_action(if kind == "rpm" { "Review in Konsole".into() } else { change.action.clone().into() });
         set_review_summary(&app, ""); app.set_review_text("Checking planned changes…".into()); app.set_operation_status("Checking dependencies…".into()); app.set_status_kind(0);
         let weak = app.as_weak();
         std::thread::spawn(move || { let result = change.preview(); let _ = weak.upgrade_in_event_loop(move |app| {
@@ -617,7 +638,7 @@ fn main() -> Result<(), slint::PlatformError> {
                         _ => ("No changes required", "Zypper found nothing to do.")
                     }} else if license { app.set_review_action("Review licenses".into()); ("License agreement required", "Click Review licenses to continue in Konsole. Read the license and decide whether to accept it. No license is accepted automatically.") }
                     else if conflict { app.set_review_action("Review solutions".into()); ("Package conflicts require attention", "Click Review solutions to review the available choices in Konsole.") }
-                    else if ok { ("Ready to continue", "Select the highlighted action below. Zypper will show the final changes and ask for confirmation in Konsole.") }
+                    else if ok { ("Review planned changes", "Review the listed changes. Zypper will ask for final confirmation in Konsole.") }
                     else { ("Unable to check changes", "Open technical details to see the reason. Close this review and try again.") };
                     if kind == "update" { app.set_overview_updates(if empty { "Up to date".into() } else if ok || license { format!("{} upgrades (last check)", app.get_review_upgrades()).into() } else { "Check incomplete".into() }); }
                     app.set_review_message(message.into()); app.set_review_guidance(guidance.into()); app.set_review_text(text.into()); app.set_review_ok(ok && !empty); app.set_operation_status(message.into()); app.set_status_kind(if empty {1} else if ok {0} else if conflict || license {3} else {2});

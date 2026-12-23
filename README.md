@@ -1,12 +1,12 @@
-# Zypper GUI 2.0.0-rc.1
+# Zypper GUI 2.0.0-rc.2
 
 **The power of Zypper, without the complexity of the command line.**
 Experimental Rust/Slint frontend for openSUSE. Build with `cargo run --release`.
 Requires zypper, rpm, pkexec, konsole and kdialog at runtime. Do not run the GUI as root.
 
-Zypper GUI 2.0 RC1 is a release candidate. Features include package search and sorting, repository refresh, exact package selection (version, architecture and repository), package installation/removal, local RPM review, updates, system checks, repository management, package locks and history.
+Zypper GUI 2.0 RC2 is a release candidate. Features include package search and sorting, repository refresh, exact package selection (version, architecture and repository), package installation/removal, local RPM review, updates, system checks, repository management, package locks and history.
 
-Choose Konsole (terminal) for the standard package workflow. The interactive GUI is experimental and requires explicit approval of the actual transaction; previews are dry-runs. Review every dependency change before approval. Keys and licenses are never accepted automatically. Unlock administrator to use the matching LAB10 / 2.0.0-rc.1 helper; close the GUI before reinstalling it. Repository refresh can reuse the authenticated session.
+Choose Konsole (terminal) for the standard package workflow. The interactive GUI is experimental and requires explicit approval of the actual transaction; previews are dry-runs. Review every dependency change before approval. Keys and licenses are never accepted automatically. Unlock administrator to use the matching LAB10 / 2.0.0-rc.2 helper; close the GUI before reinstalling it. Repository refresh can reuse the authenticated session. RC2 makes the active administrator state explicit, shows reported changes together by default, and opens technical output in a dedicated copyable view. Local RPM signature failures explain why GUI installation is unavailable; the existing trusted-signature and checksum requirements remain in place.
 
 Use a disposable snapshot-backed openSUSE VM to test real graphical transactions. Unknown prompts and interrupted transactions may still require administrator review. Check package history and the supervisor log before retrying. See BETA-TESTING.md and packaging/BUILD-RPM.md for the acceptance checklist and build instructions.
 

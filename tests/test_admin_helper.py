@@ -238,7 +238,7 @@ sys.exit(h['main']())
                 self.assertLess(len(data), 4096)
             return data
         try:
-            self.assertEqual(line(), b'READY LAB10 2.0.0-rc.1\n')
+            self.assertEqual(line(), b'READY LAB10 2.0.0-rc.2\n')
             for request in (('lab','verify'), ('lab','dup'), ('lab','install','plocate-gui'), ('lab','rpm','/tmp/file with spaces.rpm')):
                 send(*request); self.assertEqual(line(), b'LAB10\n')
                 payload = b''

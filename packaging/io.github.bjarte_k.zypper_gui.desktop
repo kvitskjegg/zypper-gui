@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=Zypper GUI 2.0 RC1
+Name=Zypper GUI 2.0 RC2
 Comment=Graphical frontend for Zypper
 Exec=zypper-gui-slint
 Icon=io.github.bjarte_k.zypper_gui

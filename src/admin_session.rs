@@ -96,5 +96,5 @@ fn check_greeting(line: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test] fn matching_greeting() { assert!(check_greeting(&format!("READY {} {}\n", PROTOCOL, env!("CARGO_PKG_VERSION"))).is_ok()); }
-    #[test] fn incompatible_greetings() { for line in ["READY\n", "READY LAB6 2.0.0-alpha.20\n", "READY LAB10 wrong\n", "READY LAB9 2.0.0-rc.1\n", "READY LAB10 2.0.0-beta.3\n", "", "garbage\n"] { assert!(check_greeting(line).is_err()); } }
+    #[test] fn incompatible_greetings() { for line in ["READY\n", "READY LAB6 2.0.0-alpha.20\n", "READY LAB10 wrong\n", "READY LAB9 2.0.0-rc.1\n", "READY LAB10 2.0.0-rc.1\n", "READY LAB10 2.0.0-beta.3\n", "", "garbage\n"] { assert!(check_greeting(line).is_err()); } }
 }

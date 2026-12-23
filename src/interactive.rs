@@ -303,7 +303,7 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                                 if prompt.options.is_empty() { return Err("Unsupported prompt after approval. Transaction supervisor will preserve Zypper; consult its log before doing anything else.".into()); }
                             } else if id == "0" {
                                 if !plan_ready { prompt.options.retain(|(v,_)| v == "n"); }
-                                for (v,label) in &mut prompt.options { *label = if v == "y" { "Apply changes — REAL package transaction".into() } else { "Cancel transaction".into() }; }
+                                for (v,label) in &mut prompt.options { *label = if v == "y" { "Apply changes to system".into() } else { "Cancel transaction".into() }; }
                             } else if id == "10" {
                                 for (v,label) in &mut prompt.options { if v == "y" { *label = "Accept displayed license for real installation".into(); } }
                             }

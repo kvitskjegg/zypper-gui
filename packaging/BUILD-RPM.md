@@ -1,6 +1,6 @@
-# RPM packaging — 2.0.0 RC1
+# RPM packaging — 2.0.0 RC2
 
-This RC1 spec still requires local and OBS build verification. Use an openSUSE development VM. The spec uses the separate zypper-gui-beta package name so the existing stable zypper-gui package is not replaced. Test coexistence and the Beta 3 to RC1 update before publishing. The app executable remains zypper-gui-slint; the helper is installed under /usr/libexec and its path is compiled in with ZYPPER_GUI_HELPER_PATH. The old manual installation uses /usr/local/libexec and should not be mixed with the RPM. No authentication retention is granted by the new PolicyKit action; it requires active administrator authentication. Validate its path and policy on every target distribution.
+This RC2 spec still requires local and OBS build verification. Use an openSUSE development VM. The spec uses the separate zypper-gui-beta package name so the existing stable zypper-gui package is not replaced. Test coexistence and the RC1 to RC2 update before publishing. The app executable remains zypper-gui-slint; the helper is installed under /usr/libexec and its path is compiled in with ZYPPER_GUI_HELPER_PATH. The old manual installation uses /usr/local/libexec and should not be mixed with the RPM. No authentication retention is granted by the new PolicyKit action; it requires active administrator authentication. Validate its path and policy on every target distribution.
 
 Run as normal user:
 

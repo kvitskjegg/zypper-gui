@@ -696,7 +696,7 @@ def main():
     def remember_log(path):
         nonlocal last_log
         last_log = path
-    print('READY LAB10 2.0.0-rc.1', flush=True)
+    print('READY LAB10 2.0.0-rc.2', flush=True)
     # Unbuffered reads prevent select from missing a buffered request.
     buf = b''
     deadline = time.monotonic() + IDLE

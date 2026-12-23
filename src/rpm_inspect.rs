@@ -3,7 +3,7 @@ use std::{path::{Path, PathBuf}, process::Command};
 pub struct Inspection {
     pub path: String, pub name: String, pub version: String, pub arch: String,
     pub size: String, pub signature: String, pub compat: String, pub sha256: String,
-    pub installed: String, pub requires: String,
+    pub installed: String, pub requires: String, pub signature_details: String,
 }
 fn rpm(args: &[&str], path: &Path) -> Result<std::process::Output, String> {
     Command::new("/usr/bin/rpm").env("LC_ALL", "C").args(args).arg("--").arg(path).output().map_err(|e| e.to_string())
@@ -30,6 +30,14 @@ fn sha256(path: &Path) -> Result<String,String> {
     if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) { return Err("Invalid SHA-256 result".into()); }
     Ok(digest.to_ascii_lowercase())
 }
+fn signature_status(text: &str, success: bool) -> &'static str {
+    let upper = text.to_ascii_uppercase();
+    if upper.contains("NOTTRUSTED") { "Signing key not trusted" }
+    else if upper.contains("NOKEY") { "Signing key missing" }
+    else if !success || upper.contains("NOT OK") || upper.contains("BAD SIGNATURE") { "Verification failed" }
+    else if upper.lines().any(|l| l.contains("SIGNATURE") && l.trim_end().ends_with(": OK")) { "Signature check passed" }
+    else { "No verified signature" }
+}
 pub fn inspect(path: &Path) -> Result<Inspection, String> {
     let path = path.canonicalize().map_err(|e| e.to_string())?;
     let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
@@ -39,15 +47,11 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
     let fields: Vec<_> = metadata.lines().collect();
     if fields.len() != 3 || fields.iter().any(|v| v.is_empty()) { return Err("Unexpected RPM metadata".into()); }
     let (name, version, arch) = (fields[0], fields[1], fields[2]);
-    let signature = match rpm(&["-Kv"], &path) {
+    let (signature, signature_details) = match rpm(&["-Kv"], &path) {
         Ok(out) => {
             let text = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-            let upper = text.to_ascii_uppercase();
-            if upper.contains("NOKEY") || upper.contains("NOTTRUSTED") { "Unknown or untrusted key".into() }
-            else if !out.status.success() { "Verification failed".into() }
-            else if upper.lines().any(|l| l.contains("SIGNATURE") && l.trim_end().ends_with(": OK")) { "Signature check passed".into() }
-            else { "No verified signature (digest only or unknown format)".into() }
-        }, Err(e) => format!("Check unavailable: {e}")
+            (signature_status(&text, out.status.success()).to_owned(), format!("RPM signature check ({}):\n{text}", out.status))
+        }, Err(e) => ("Check unavailable".into(), e)
     };
     let host = std::env::consts::ARCH;
     let compat = if arch == "noarch" || arch == host { "Matches system" } else { "Different architecture — review required" };
@@ -58,5 +62,18 @@ pub fn inspect(path: &Path) -> Result<Inspection, String> {
     };
     let requires = checked(rpm(&["-qpR"], &path)?).unwrap_or_else(|e| format!("Cannot read requirements: {e}"));
     if sha256(&path)? != digest { return Err("RPM changed during inspection. Choose it again.".into()); }
-    Ok(Inspection { sha256: digest, path: path.to_string_lossy().into_owned(), name: name.into(), version: version.into(), arch: arch.into(), size: if meta.len() >= 1073741824 { format!("{:.1} GiB", meta.len() as f64 / 1073741824.0) } else if meta.len() >= 1048576 { format!("{:.1} MiB", meta.len() as f64 / 1048576.0) } else { format!("{:.1} KiB", meta.len() as f64 / 1024.0) }, signature, compat: compat.into(), installed, requires })
+    Ok(Inspection { sha256: digest, path: path.to_string_lossy().into_owned(), name: name.into(), version: version.into(), arch: arch.into(), size: if meta.len() >= 1073741824 { format!("{:.1} GiB", meta.len() as f64 / 1073741824.0) } else if meta.len() >= 1048576 { format!("{:.1} MiB", meta.len() as f64 / 1048576.0) } else { format!("{:.1} KiB", meta.len() as f64 / 1024.0) }, signature, compat: compat.into(), installed, requires, signature_details })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test] fn signature_status_is_conservative() {
+        assert_eq!(signature_status("Header signature: NOKEY", false), "Signing key missing");
+        assert_eq!(signature_status("Header signature: NOTTRUSTED", false), "Signing key not trusted");
+        assert_eq!(signature_status("Header signature: OK", true), "Signature check passed");
+        assert_eq!(signature_status("Header signature: OK", false), "Verification failed");
+        assert_eq!(signature_status("Header signature: OK\nPayload digest: NOT OK", true), "Verification failed");
+        assert_eq!(signature_status("SHA256 digest: OK", true), "No verified signature");
+    }
 }

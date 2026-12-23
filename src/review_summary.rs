@@ -61,13 +61,33 @@ pub fn package_lists(text: &str) -> [String; 3] {
     let summary = parse(text);
     let counts = [summary.upgrades, summary.new_packages, summary.removals];
     std::array::from_fn(|i| {
-        if lists[i].is_empty() { if counts[i] == "0" { "No packages in this category.".into() } else { "No explicit list found. See technical details for the full Zypper output.".into() } }
+        if lists[i].is_empty() { if counts[i] == "0" { "No packages in this category.".into() } else { "Not reported. See technical details for the full Zypper output.".into() } }
         else { lists[i].join("\n") }
     })
+}
+// The first view shows reported lists together, not an arbitrary empty category.
+pub fn review_lists(text: &str) -> [String; 4] {
+    let lists = package_lists(text);
+    let mut all = Vec::new();
+    for (label, list) in ["Updates", "New packages", "Removals"].iter().zip(lists.iter()) {
+        if !list.starts_with("Not reported.") && !list.starts_with("No packages in this category.") {
+            all.push(format!("{label}:\n{list}"));
+        }
+    }
+    all.push("See technical details for the complete Zypper output, including any other changes.".into());
+    [all.join("\n\n"), lists[0].clone(), lists[1].clone(), lists[2].clone()]
 }
 #[cfg(test)]
 mod list_tests {
     use super::*;
+    #[test] fn local_rpm_default_review() {
+        let text = "The following NEW package is going to be installed:\n  crystal-dock\n\n1 new package to install.";
+        let lists = review_lists(text);
+        assert!(lists[0].contains("New packages:\ncrystal-dock"));
+        assert_eq!(lists[2], "crystal-dock");
+        assert!(lists[1].starts_with("Not reported."));
+        assert!(review_lists("Error")[0].contains("technical details"));
+    }
     #[test] fn explicit_lists() {
         let p = package_lists("The following 2 packages are going to be upgraded:\n  A B\n\nThe following NEW package is going to be installed:\n  C\n\n2 packages to upgrade, 1 new.\n");
         assert_eq!(p[0], "A\nB"); assert_eq!(p[1], "C");
