@@ -1,8 +1,8 @@
 
-%global cargo_version 2.0.0-rc.2
+%global cargo_version 2.0.0-rc.3
 
 Name:           zypper-gui-beta
-Version:        2.0.0~rc.2
+Version:        2.0.0~rc.3
 Release:        0
 Summary:        Graphical frontend for Zypper
 License:        GPL-3.0-or-later
@@ -29,6 +29,7 @@ BuildRequires:  polkit
 
 Requires:       zypper
 Requires:       rpm
+Requires:       gpg2
 Requires:       python3
 Requires:       polkit
 Requires:       konsole
@@ -88,7 +89,7 @@ install -D -m 0644 packaging/io.github.bjarte_k.zypper_gui.metainfo.xml \
 install -D -m 0644 packaging/io.github.bjarte_k.zypper_gui.policy \
     %{buildroot}%{_datadir}/polkit-1/actions/io.github.bjarte_k.zypper_gui.policy
 
-sed -i 's/^Name=.*/Name=Zypper GUI 2.0 RC2/' \
+sed -i 's/^Name=.*/Name=Zypper GUI 2.0 RC3/' \
     %{buildroot}%{_datadir}/applications/io.github.bjarte_k.zypper_gui.desktop
 
 %check

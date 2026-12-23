@@ -1,5 +1,5 @@
 use std::{io::{BufRead, BufReader, Read, Write}, process::{Child, ChildStdin, ChildStdout, Command, Stdio}, sync::{Mutex, MutexGuard, OnceLock}};
-pub const PROTOCOL: &str = "LAB10";
+pub const PROTOCOL: &str = "LAB11";
 const HELPER: &str = match option_env!("ZYPPER_GUI_HELPER_PATH") { Some(path) => path, None => "/usr/local/libexec/zypper-gui-admin-session" };
 struct Session { child: Child, input: ChildStdin, output: BufReader<ChildStdout> }
 static SESSION: OnceLock<Mutex<Option<Session>>> = OnceLock::new();
@@ -96,5 +96,5 @@ fn check_greeting(line: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     #[test] fn matching_greeting() { assert!(check_greeting(&format!("READY {} {}\n", PROTOCOL, env!("CARGO_PKG_VERSION"))).is_ok()); }
-    #[test] fn incompatible_greetings() { for line in ["READY\n", "READY LAB6 2.0.0-alpha.20\n", "READY LAB10 wrong\n", "READY LAB9 2.0.0-rc.1\n", "READY LAB10 2.0.0-rc.1\n", "READY LAB10 2.0.0-beta.3\n", "", "garbage\n"] { assert!(check_greeting(line).is_err()); } }
+    #[test] fn incompatible_greetings() { for line in ["READY\n", "READY LAB6 2.0.0-alpha.20\n", "READY LAB10 wrong\n", "READY LAB9 2.0.0-rc.1\n", "READY LAB10 2.0.0-rc.1\n", "READY LAB10 2.0.0-rc.2\n", "READY LAB10 2.0.0-beta.3\n", "", "garbage\n"] { assert!(check_greeting(line).is_err()); } }
 }

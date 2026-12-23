@@ -154,7 +154,7 @@ export component MainWindow inherits Window {
     in property <string> review-package: "";
     in property <bool> restart-recommended: false;
     property <bool> active-work: (root.lab-running && !root.lab-waiting) || root.session-busy || root.change-busy || root.busy || root.admin-busy || root.rpm-busy || root.history-busy;
-    property <bool> navigation-blocked: root.lab-running || root.active-work || (root.review-open && (root.review-ok || root.review-conflict || root.review-license));
+    property <bool> navigation-blocked: root.key-review-open || root.lab-running || root.active-work || (root.review-open && (root.review-ok || root.review-conflict || root.review-license));
     in property <string> activity-glyph: "●";
     in-out property <bool> repo-command: false;
     in-out property <string> repo-copy: "";
@@ -187,8 +187,20 @@ export component MainWindow inherits Window {
     in property <string> rpm-version: "—";
     in property <string> rpm-arch: "—";
     in property <string> rpm-size: "—";
+    in property <int> rpm-install-policy: 0;
     in property <string> rpm-signature: "Not checked";
     in property <string> rpm-signature-details: "";
+    in property <string> rpm-integrity: "Not checked";
+    in property <string> rpm-key-ids: "";
+    in property <bool> key-review-open: false;
+    in-out property <bool> key-confirmed: false;
+    in property <string> key-identity: "";
+    in property <string> key-fingerprint: "";
+    in property <string> key-source: "";
+    callback choose-key();
+    callback cancel-key();
+    callback import-key();
+    callback recheck-rpm();
     in-out property <bool> rpm-details-open: false;
     in-out property <string> output-copy-status: "";
     callback copy-output(string);
@@ -286,6 +298,19 @@ export component MainWindow inherits Window {
                 }
             }
             Rectangle { width: 1px; background: Theme.border; }
+            if root.key-review-open: VerticalLayout { horizontal-stretch: 1; vertical-stretch: 1; padding: 20px; spacing: 12px;
+                Label { text: "Review publisher key"; font-size: 26px; font-weight: 700; height: 36px; }
+                Label { text: "Importing a key adds it to the system RPM trust store, not just for this package."; color: #e4bf75; wrap: word-wrap; min-height: 44px; }
+                Muted { text: "The short key ID matches the RPM, but this alone does not prove ownership. Compare the complete fingerprint with the publisher's official source."; wrap: word-wrap; min-height: 48px; }
+                TextEdit { text: "Key file: " + root.key-source + "\n\nPublisher identity (declared by the key):\n" + root.key-identity + "\n\nPrimary fingerprint, followed by usable subkey fingerprints:\n" + root.key-fingerprint + "\n\nRPM missing key ID: " + root.rpm-key-ids; read-only: true; wrap: TextWrap.word-wrap; font-size: 14px; vertical-stretch: 1; min-height: 100px; }
+                Action { label: (root.key-confirmed ? "✓  " : "○  ") + "I verified the fingerprint and trust this publisher"; selected: root.key-confirmed; clicked => { root.key-confirmed = !root.key-confirmed; } }
+                if !root.session-active: Muted { text: "Unlock administrator above to import this key."; color: #e4bf75; wrap: word-wrap; }
+                HorizontalLayout { spacing: 8px;
+                    Action { width: 110px; label: "Cancel"; clicked => { root.cancel-key(); } }
+                    Rectangle { horizontal-stretch: 1; }
+                    Action { width: 200px; label: "Import trusted key"; selected: true; enabled: root.key-confirmed && root.session-active && !root.active-work; clicked => { root.import-key(); } }
+                }
+            }
             if (root.lab-open && root.lab-details) || (root.review-open && !root.review-admin && root.technical) || (!root.lab-open && !root.review-open && root.page == 2 && root.rpm-details-open): VerticalLayout {
                 horizontal-stretch: 1; vertical-stretch: 1; padding: 20px; spacing: 12px;
                 Label { text: root.lab-open ? "Transaction output" : root.review-open ? "Zypper output" : "RPM signature details"; font-size: 26px; font-weight: 700; height: 36px; }
@@ -302,7 +327,7 @@ export component MainWindow inherits Window {
                 Label { text: root.lab-real ? (root.page == 0 ? (root.update-verb == "dup" ? "Distribution upgrade — real transaction" : "System update — real transaction") : root.page == 1 ? "Package changes" : root.page == 3 ? "System check — real transaction" : root.page == 2 ? "Local RPM installation" : "Experimental real package transaction") : root.page == 0 ? "System updates — interactive preview" : root.page == 3 ? "System check — interactive preview" : root.page == 1 ? "Packages — interactive preview" : root.page == 2 ? "Local RPM — interactive preview" : "Interactive Zypper lab"; font-size: 26px; font-weight: 700; height: 36px; }
                 Muted { text: root.lab-real ? "System changes — experimental; test in a disposable VM." : root.lab-demo ? "Simulation only — no system commands" : root.page == 7 ? "Authenticated experimental dry-run — cached repositories only" : "Dry-run only — cached repositories; no package changes"; wrap: word-wrap; min-height: 28px; }
                 if root.lab-real || root.page == 1 || root.page == 2: Muted { text: root.lab-operation + ((root.lab-kind == "rpm" || root.lab-kind == "live-rpm") ? " · " + root.lab-target : ""); wrap: word-wrap; min-height: 28px; }
-                if root.lab-staged != "": Muted { text: "Verified staged RPM: " + root.lab-staged; wrap: word-wrap; min-height: 42px; }
+                if root.lab-staged != "": Muted { text: "Selected RPM: " + root.lab-staged; wrap: word-wrap; min-height: 42px; }
                 if root.lab-kind == "reinstall" || root.lab-kind == "live-reinstall": Muted { text: "Forced reinstall by package name; Zypper may choose a different version."; wrap: word-wrap; min-height: 28px; }
                 if root.lab-title == "License agreement": Muted { text: root.lab-real ? "Read the complete agreement before accepting for real installation." : "Read the complete scrollable agreement before choosing. Acceptance applies to this preview only."; wrap: word-wrap; min-height: 28px; }
                 Label { text: root.lab-title; color: root.lab-waiting || root.lab-result == 3 ? #e4bf75 : root.lab-result == 1 ? Theme.success : root.lab-result == 4 ? #ed7777 : Theme.accent; font-size: 20px; font-weight: 700; height: 34px; }
@@ -345,7 +370,7 @@ export component MainWindow inherits Window {
                 HorizontalLayout { spacing: 8px;
                     Action { compact: true; width: 142px; label: "Show raw output"; clicked => { root.output-copy-status = ""; root.lab-details = true; } }
                     if root.lab-real && !root.lab-running && root.lab-log-available: Action { compact: true; width: 160px; label: "Read transaction log"; enabled: root.session-active && !root.active-work; clicked => { root.read-transaction-log(); } }
-                    if !root.lab-running && !root.lab-real && root.page < 4: Action { compact: true; width: 150px; label: "Standard preview"; enabled: !root.active-work && !root.blocked; clicked => { root.lab-stop(); root.prepare(root.lab-kind, root.lab-target); } }
+                    if !root.lab-running && !root.lab-real && root.page < 4: Action { compact: true; width: 150px; label: "Standard preview"; enabled: !root.active-work && !root.blocked && (root.page != 2 || root.rpm-install-policy != 0); clicked => { root.lab-stop(); root.prepare(root.lab-kind, root.lab-target); } }
                     Rectangle { horizontal-stretch: 1; }
                     Action { compact: true; width: 100px; label: root.lab-running ? "Stop" : root.page == 7 ? "Close test" : "Back"; enabled: root.lab-title != "Stopping preview…" && (!root.lab-running || !root.lab-committed); clicked => { root.lab-stop(); } }
                     if root.lab-waiting && root.lab-options.length > 0: Action { compact: true; width: 160px; label: root.lab-title == "Confirm planned changes" ? (root.lab-real ? "Confirm selection" : "Confirm selection") : root.lab-title == "License agreement" ? "Confirm license choice" : root.lab-real ? "Confirm choice" : "Continue preview"; selected: true; enabled: root.lab-selected >= 0; clicked => { root.lab-answer(); } }
@@ -530,7 +555,7 @@ export component MainWindow inherits Window {
                     }
                 }
             }
-            if !root.lab-open && !root.review-open && root.page != 1 && root.page != 4 && !(root.page == 2 && root.rpm-details-open): ScrollView { horizontal-stretch: 1; content-width: self.width;
+            if !root.lab-open && !root.review-open && root.page != 1 && root.page != 4 && !root.key-review-open && !(root.page == 2 && root.rpm-details-open): ScrollView { horizontal-stretch: 1; content-width: self.width;
                 VerticalLayout { padding: 28px; spacing: 12px; alignment: start;
                     Label { text: root.pages[root.page]; color: Theme.accent; font-size: 12px; height: 20px; }
                     Label { text: root.headings[root.page]; font-size: 30px; font-weight: 700; height: 40px; }
@@ -582,9 +607,9 @@ export component MainWindow inherits Window {
                     }
                     if root.page == 2 && !root.review-open: VerticalLayout { spacing: 12px; alignment: start;
                         HorizontalLayout { spacing: 8px;
-                            Muted { text: root.rpm-status; horizontal-stretch: 1; overflow: elide; }
-                            Action { width: 150px; label: "Choose RPM..."; enabled: !root.rpm-busy && !root.blocked; selected: true; clicked => { root.choose-rpm(); } }
-                            Action { width: 110px; label: "Clear file"; enabled: !root.rpm-busy && !root.blocked; clicked => { root.clear-rpm(); } }
+                            Muted { text: root.rpm-status; horizontal-stretch: 1; wrap: word-wrap; min-height: 28px; }
+                            Action { width: 150px; label: "Choose RPM..."; enabled: !root.active-work && !root.blocked; selected: true; clicked => { root.choose-rpm(); } }
+                            Action { width: 110px; label: "Clear file"; enabled: !root.active-work && !root.blocked; clicked => { root.clear-rpm(); } }
                         }
                         Rectangle { height: 76px; background: Theme.active; border-radius: 8px;
                             VerticalLayout { padding: 12px; spacing: 4px;
@@ -594,19 +619,28 @@ export component MainWindow inherits Window {
                         }
                         if root.rpm-path != "": HorizontalLayout { spacing: 8px;
                             Action { label: "Interactive preview"; width: 200px; selected: true; enabled: root.session-active && !root.active-work && !root.blocked; clicked => { root.lab-start("rpm", root.rpm-path); } }
-                            Action { label: "Preview for Konsole"; width: 180px; enabled: !root.blocked && !root.rpm-busy; clicked => { root.prepare("rpm", root.rpm-path); } }
+                            Action { label: "Preview for Konsole"; width: 180px; enabled: !root.blocked && !root.active-work && root.rpm-install-policy != 0; clicked => { root.prepare("rpm", root.rpm-path); } }
                         }
-                        if root.rpm-path != "": Action { label: "Install in GUI (experimental)"; width: 300px; enabled: root.session-active && !root.active-work && !root.blocked && root.rpm-sha256 != "" && root.rpm-signature == "Signature check passed"; clicked => { root.lab-start("live-rpm", root.rpm-path); } }
-                        if root.rpm-path != "": VerticalLayout { spacing: 4px;
-                            Label { text: "Signature: " + root.rpm-signature; color: root.rpm-signature == "Signature check passed" ? Theme.success : #e4bf75; wrap: word-wrap; min-height: 24px; }
-                            Muted { text: root.rpm-signature != "Signature check passed" ? "GUI installation is blocked because the RPM signature could not be verified. Verify the source and signing key before installing. Konsole allows separate review." : !root.session-active ? "Unlock administrator to install in the GUI." : root.rpm-sha256 == "" ? "File checksum unavailable. Choose the RPM again." : "GUI installation requires confirmation. Experimental — test in a disposable VM."; color: #e4bf75; wrap: word-wrap; min-height: 42px; }
-                            Action { width: 190px; label: "Show signature details"; clicked => { root.output-copy-status = ""; root.rpm-details-open = true; } }
+                        if root.rpm-path != "": Rectangle { background: Theme.surface; border-radius: 6px; border-width: 1px; border-color: Theme.border;
+                            VerticalLayout { padding: 12px; spacing: 8px;
+                                Label { text: root.rpm-install-policy == 1 ? "Verified publisher" : root.rpm-install-policy == 2 ? "Unknown publisher" : "Package verification failed or incomplete"; font-size: 18px; font-weight: 700; color: root.rpm-install-policy == 1 ? Theme.success : root.rpm-install-policy == 2 ? #e4bf75 : #ed7777; wrap: word-wrap; }
+                                Muted { text: root.rpm-install-policy == 1 ? "The package is signed by a key trusted on this system. Only install software from sources you trust." : root.rpm-install-policy == 2 ? "The publisher could not be verified. Only install if you trust the download source. You can continue without importing a key." : "The package could not be checked safely. Installation is blocked. Download a fresh copy from the publisher or review the technical details."; wrap: word-wrap; min-height: 44px; }
+                                HorizontalLayout { spacing: 8px; alignment: start;
+                                    Action { label: root.rpm-install-policy == 2 ? "Install anyway…" : "Install in GUI (experimental)"; width: 260px; selected: root.rpm-install-policy == 1; label-color: root.rpm-install-policy == 2 ? #e4bf75 : Theme.foreground; enabled: root.session-active && !root.active-work && !root.blocked && root.rpm-sha256 != "" && root.rpm-install-policy != 0; clicked => { root.lab-start("live-rpm", root.rpm-path); } }
+                                    if root.rpm-signature == "Signing key missing" && root.rpm-key-ids != "" && root.rpm-install-policy == 2: Action { width: 200px; label: "Import signing key…"; enabled: !root.active-work && !root.blocked; clicked => { root.choose-key(); } }
+                                }
+                                if root.rpm-install-policy == 2 && root.rpm-signature == "Signing key missing": Muted { text: "Optional: obtain the public key from the software publisher and verify its fingerprint before importing."; wrap: word-wrap; min-height: 30px; }
+                                if !root.session-active && root.rpm-install-policy != 0: Muted { text: "Unlock administrator to install."; wrap: word-wrap; }
+                                HorizontalLayout { spacing: 8px; alignment: start;
+                                    Action { width: 190px; label: "Technical details"; enabled: !root.active-work; clicked => { root.output-copy-status = ""; root.rpm-details-open = true; } }
+                                    Action { width: 150px; label: "Verify again"; enabled: !root.active-work && !root.blocked; clicked => { root.recheck-rpm(); } }
+                                }
+                            }
                         }
                         Label { text: "Package details"; font-weight: 700; height: 26px; }
                         DataRow { first: root.rpm-name; second: root.rpm-version + " / " + root.rpm-arch; third: root.rpm-size; }
-                        if root.rpm-sha256 != "": Muted { text: "SHA-256: " + root.rpm-sha256; wrap: word-wrap; min-height: 32px; }
                         Label { text: "Package checks"; font-weight: 700; height: 26px; }
-                        DataRow { first: "Package signature"; second: root.rpm-signature; third: "RPM check"; }
+                        DataRow { first: "Publisher"; second: root.rpm-install-policy == 1 ? "Verified" : root.rpm-install-policy == 2 ? "Unknown" : "Not verified"; third: "RPM check"; }
                         DataRow { first: "Architecture"; second: root.rpm-compat; third: root.rpm-arch; }
                         DataRow { first: "Installed version"; second: root.rpm-installed; third: "Local database"; }
                         DataRow { first: "Dependencies"; second: "Requirements listed below"; third: "Not resolved"; }
@@ -697,7 +731,7 @@ export component MainWindow inherits Window {
                         Rectangle { height: 1px; background: Theme.border; }
                         Label { text: "Administrator session"; font-size: 18px; font-weight: 700; height: 24px; }
                         Muted { text: root.session-available ? "Optional session for previews, protected history, package locks and repository changes. Expires after 5 minutes of inactivity. Package transactions in Konsole still require authentication." : "Optional administrator helper is not installed. Standard authentication remains available."; wrap: word-wrap; min-height: 54px; }
-                        Muted { text: root.session-active ? "Administrator helper verified: LAB10 / 2.0.0-rc.2" : "Required helper: LAB10 / 2.0.0-rc.2 (verified when unlocked)."; wrap: word-wrap; min-height: 24px; }
+                        Muted { text: root.session-active ? "Administrator helper verified: LAB10 / 2.0.0-rc.3" : "Required helper: LAB10 / 2.0.0-rc.3 (verified when unlocked)."; wrap: word-wrap; min-height: 24px; }
                         HorizontalLayout { spacing: 8px;
                             Label { text: "Developer test tools"; horizontal-stretch: 1; }
                             Action { compact: true; width: 100px; label: root.developer-mode ? "Hide" : "Show"; selected: root.developer-mode; clicked => { root.developer-mode = !root.developer-mode; } }

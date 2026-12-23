@@ -114,6 +114,32 @@ fn selected_variant(app: &MainWindow, mode: &str, target: &str) -> bool {
         else { app.get_variant_mode().as_str() == mode && app.get_variant_target().as_str() == target }
 }
 
+fn show_rpm(app: &MainWindow, r: rpm_inspect::Inspection, status: &str) {
+    app.set_rpm_sha256(r.sha256.into()); app.set_rpm_path(r.path.into()); app.set_rpm_name(r.name.into());
+    app.set_rpm_version(r.version.into()); app.set_rpm_arch(r.arch.into()); app.set_rpm_size(r.size.into());
+    app.set_rpm_signature(r.signature.into()); app.set_rpm_signature_details(r.signature_details.into());
+    app.set_rpm_install_policy(r.install_policy); app.set_rpm_integrity(r.integrity.into()); app.set_rpm_key_ids(r.key_ids.join(" ").into());
+    app.set_rpm_details_open(false); app.set_rpm_compat(r.compat.into());
+    app.set_rpm_installed(r.installed.into()); app.set_rpm_requires(r.requires.into());
+    app.set_rpm_status(status.into());
+}
+// KDialog is a separate Wayland client, not a child of the Slint window.
+// Temporarily hide the main window so it cannot obscure the file chooser.
+fn begin_file_dialog(app: &MainWindow) -> bool {
+    app.set_rpm_busy(true);
+    if let Err(e) = app.hide() {
+        app.set_rpm_busy(false);
+        app.set_rpm_status(format!("Cannot open file chooser: {e}").into());
+        return false;
+    }
+    true
+}
+fn restore_file_dialog(app: &MainWindow) {
+    if let Err(e) = app.show() {
+        eprintln!("Cannot restore Zypper GUI after file chooser: {e}");
+        let _ = slint::quit_event_loop();
+    }
+}
 fn main() -> Result<(), slint::PlatformError> {
     slint::BackendSelector::new().select()?;
     slint::set_xdg_app_id("io.github.bjarte_k.zypper_gui")?;
@@ -425,9 +451,100 @@ fn main() -> Result<(), slint::PlatformError> {
             });
         });
     });
+    let pending_key = Arc::new(Mutex::new(None::<rpm_inspect::KeyCandidate>));
+    let pending = pending_key.clone(); let weak = app.as_weak();
+    app.on_cancel_key(move || {
+        if let Some(app) = weak.upgrade() {
+            if app.get_rpm_busy() { return; }
+            pending.lock().unwrap().take(); app.set_key_confirmed(false); app.set_key_review_open(false);
+        }
+    });
+    let pending = pending_key.clone(); let weak = app.as_weak();
+    app.on_choose_key(move || {
+        let Some(app) = weak.upgrade() else { return; };
+        if (app.get_rpm_busy() || app.get_change_busy() || app.get_session_busy() || app.get_busy() || app.get_admin_busy() || app.get_history_busy() || app.get_lab_running()) || app.get_review_open() || app.get_lab_open() || app.get_page() != 2 || app.get_rpm_signature().as_str() != "Signing key missing" { return; }
+        let ids: Vec<String> = app.get_rpm_key_ids().split_whitespace().map(str::to_owned).collect();
+        if ids.is_empty() { app.set_rpm_status("Signing key ID unavailable — see details.".into()); return; }
+        pending.lock().unwrap().take();
+        if !begin_file_dialog(&app) { return; }
+        app.set_rpm_status("Inspecting public key…".into());
+        let weak = app.as_weak(); let pending = pending.clone();
+        std::thread::spawn(move || {
+            let selection = rpm_inspect::choose_key_file();
+            let _ = weak.clone().upgrade_in_event_loop(|app| restore_file_dialog(&app));
+            let result = selection.and_then(|path| path.map(|p| rpm_inspect::inspect_key(&p)).transpose());
+            let _ = weak.upgrade_in_event_loop(move |app| {
+            app.set_rpm_busy(false);
+            match result {
+                Ok(Some(key)) if key.matches_missing(&ids) => {
+                    app.set_key_identity(key.identity.clone().into()); app.set_key_fingerprint(key.fingerprints.join("\n").into());
+                    app.set_key_source(key.source.clone().into()); app.set_key_confirmed(false); app.set_key_review_open(true);
+                    *pending.lock().unwrap() = Some(key);
+                    app.set_rpm_status("Review public key before importing.".into());
+                }
+                Ok(Some(key)) => app.set_rpm_status(format!("Wrong key. Required ID: {}. Selected primary fingerprint: {}. No key imported.", ids.join(", "), key.fingerprint).into()),
+                Ok(None) => app.set_rpm_status("No key selected.".into()),
+                Err(e) => { app.set_rpm_status(e.clone().into()); app.set_operation_status(e.into()); app.set_status_kind(3); }
+            }
+            });
+        });
+    });
+    let pending = pending_key.clone(); let weak = app.as_weak();
+    app.on_import_key(move || {
+        let Some(app) = weak.upgrade() else { return; };
+        if (app.get_rpm_busy() || app.get_change_busy() || app.get_session_busy() || app.get_busy() || app.get_admin_busy() || app.get_history_busy() || app.get_lab_running()) || !app.get_key_review_open() || !app.get_key_confirmed() || app.get_page() != 2 || !app.get_session_active() || app.get_rpm_signature().as_str() != "Signing key missing" { return; }
+        let Some(key) = pending.lock().unwrap().take() else { return; };
+        let path = PathBuf::from(app.get_rpm_path().as_str()); let digest = app.get_rpm_sha256().to_string();
+        app.set_key_review_open(false); app.set_rpm_busy(true); app.set_rpm_status("Importing reviewed public key…".into());
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(), String> {
+            let before = rpm_inspect::recheck(&path, &digest)?;
+            if before.signature != "Signing key missing" || !key.matches_missing(&before.key_ids) {
+                return Err("RPM signing status changed. Review again before importing.".into());
+            }
+            match admin_session::request(&["import-public-key".into(), key.armor, key.fingerprint]) {
+                Some(Ok((0, _, _))) => Ok(()),
+                Some(Ok((_, out, err))) => Err(format!("Key import failed: {} {}", String::from_utf8_lossy(&out), String::from_utf8_lossy(&err))),
+                Some(Err(e)) => Err(e),
+                None => Err("Administrator session expired. Unlock and review the key again.".into()),
+            } })();
+            let rechecked = rpm_inspect::recheck(&path, &digest);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                app.set_rpm_busy(false); app.set_session_active(admin_session::active());
+                let imported = result.is_ok();
+                let status = match result { Ok(()) => "Public key imported. RPM checked again.".to_owned(), Err(e) => e };
+                match rechecked {
+                    Ok(r) => show_rpm(&app, r, &status),
+                    Err(e) => { app.invoke_clear_rpm(); app.set_rpm_status(format!("{status} {e}").into()); }
+                }
+                app.set_operation_status(status.into());
+                app.set_status_kind(if imported && app.get_rpm_signature().as_str() == "Signature check passed" { 1 } else { 3 });
+            });
+        });
+    });
     let weak = app.as_weak();
+    app.on_recheck_rpm(move || {
+        let Some(app) = weak.upgrade() else { return; };
+        if (app.get_rpm_busy() || app.get_change_busy() || app.get_session_busy() || app.get_busy() || app.get_admin_busy() || app.get_history_busy() || app.get_lab_running()) || app.get_rpm_path().is_empty() || app.get_key_review_open() { return; }
+        let path = PathBuf::from(app.get_rpm_path().as_str()); let digest = app.get_rpm_sha256().to_string();
+        app.set_rpm_busy(true);
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            let result = rpm_inspect::recheck(&path, &digest);
+            let _ = weak.upgrade_in_event_loop(move |app| {
+                app.set_rpm_busy(false);
+                match result {
+                    Ok(r) => show_rpm(&app, r, "RPM checked again — no package changes made."),
+                    Err(e) => { app.invoke_clear_rpm(); app.set_rpm_status(e.into()); }
+                }
+            });
+        });
+    });
+    let pending = pending_key.clone(); let weak = app.as_weak();
     app.on_clear_rpm(move || {
         if let Some(app) = weak.upgrade() {
+            pending.lock().unwrap().take(); app.set_key_confirmed(false); app.set_key_review_open(false); app.set_rpm_install_policy(0); app.set_rpm_integrity("Not checked".into()); app.set_rpm_key_ids("".into());
             app.set_rpm_sha256("".into()); app.set_rpm_path("".into()); app.set_rpm_name("No RPM selected".into());
             app.set_rpm_version("—".into()); app.set_rpm_arch("—".into()); app.set_rpm_size("—".into());
             app.set_rpm_signature("Not checked".into()); app.set_rpm_signature_details("".into()); app.set_rpm_details_open(false); app.set_rpm_compat("Not checked".into());
@@ -438,20 +555,18 @@ fn main() -> Result<(), slint::PlatformError> {
     let weak = app.as_weak();
     app.on_choose_rpm(move || {
         let Some(app) = weak.upgrade() else { return; };
-        if app.get_rpm_busy() { return; }
-        app.set_rpm_busy(true);
+        if app.get_rpm_busy() || app.get_key_review_open() { return; }
+        if !begin_file_dialog(&app) { return; }
         let weak = app.as_weak();
         std::thread::spawn(move || {
-            let result = rpm_inspect::choose().and_then(|path| path.map(|p| rpm_inspect::inspect(&p)).transpose());
+            let selection = rpm_inspect::choose();
+            let _ = weak.clone().upgrade_in_event_loop(|app| restore_file_dialog(&app));
+            let result = selection.and_then(|path| path.map(|p| rpm_inspect::inspect(&p)).transpose());
             let _ = weak.upgrade_in_event_loop(move |app| {
                 app.set_rpm_busy(false);
                 match result {
                     Ok(Some(r)) => {
-                        app.set_rpm_sha256(r.sha256.into()); app.set_rpm_path(r.path.into()); app.set_rpm_name(r.name.into());
-                        app.set_rpm_version(r.version.into()); app.set_rpm_arch(r.arch.into()); app.set_rpm_size(r.size.into());
-                        app.set_rpm_signature(r.signature.into()); app.set_rpm_signature_details(r.signature_details.into()); app.set_rpm_details_open(false); app.set_rpm_compat(r.compat.into());
-                        app.set_rpm_installed(r.installed.into()); app.set_rpm_requires(r.requires.into());
-                        app.set_rpm_status("RPM inspected — no changes made".into());
+                        show_rpm(&app, r, "RPM inspected — no changes made");
                     }
                     Ok(None) => (),
                     Err(e) => { app.invoke_clear_rpm(); app.set_rpm_status(e.into()); }
@@ -472,7 +587,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let real = (variant && kind.starts_with("live-")) || matches!(kind.as_str(), "live-install" | "live-remove" | "live-reinstall" | "live-verify" | "live-rpm" | "live-update");
         if real {
             if kind == "live-rpm" {
-                if app.get_page() != 2 || app.get_rpm_path().as_str() != target.as_str() || app.get_rpm_sha256().len() != 64 { return; }
+                if app.get_page() != 2 || app.get_rpm_path().as_str() != target.as_str() || app.get_rpm_sha256().len() != 64 || app.get_rpm_install_policy() == 0 || app.get_key_review_open() { return; }
             } else if kind == "live-update" {
                 if app.get_page() != 0 || !target.is_empty() || changes::system_update_verb().is_none() { return; }
             } else if kind == "live-verify" {
@@ -498,7 +613,7 @@ fn main() -> Result<(), slint::PlatformError> {
         app.set_lab_details(false); app.set_lab_open(true); app.set_lab_running(true); app.set_lab_waiting(false); app.set_lab_demo(mode == "demo");
         app.set_lab_summary(ModelRc::new(VecModel::from(vec![slint::SharedString::default(); 5]))); app.set_lab_has_summary(false); app.set_lab_other_detail("".into()); app.set_lab_download("Unknown".into()); app.set_lab_category(0); app.set_lab_result(0);
         app.set_lab_title(if real { "Planning real transaction…" } else { "Starting interactive preview…" }.into()); app.set_lab_text(if real { "Experimental operation. Review all changes before approving." } else { "No package installation will be performed." }.into()); app.set_lab_log("".into()); app.set_lab_options(ModelRc::default()); app.set_lab_selected(-1);
-        let worker_target = if mode == "live-rpm" { format!("{}\n{}", target, app.get_rpm_sha256()) } else { target };
+        let worker_target = if mode == "live-rpm" { format!("{}\n{}{}", target, app.get_rpm_sha256(), if app.get_rpm_install_policy() == 2 { "\nallow-unverified" } else { "" }) } else { target };
         std::thread::spawn(move || interactive::run(mode, worker_target, etx, rrx));
     });
     let weak = app.as_weak(); let slot = lab.clone();
@@ -613,6 +728,7 @@ fn main() -> Result<(), slint::PlatformError> {
     app.on_prepare(move |kind, target| {
         let Some(app) = weak.upgrade() else { return; };
         if app.get_session_busy() || app.get_change_busy() || app.get_review_open() || app.get_busy() || app.get_rpm_busy() || app.get_admin_busy() || app.get_history_busy() { return; }
+        if kind == "rpm" && (app.get_rpm_install_policy() == 0 || target != app.get_rpm_path()) { return; }
         if package_variant::MODES.contains(&kind.as_str()) && !selected_variant(&app, kind.as_str(), target.as_str()) { return; }
         let change = match changes::Changes::new(kind.as_str(), target.as_str()) { Ok(c) => c, Err(e) => { app.set_operation_status(e.into()); app.set_status_kind(2); return; } };
         *p.borrow_mut() = Some(change.clone());
@@ -748,7 +864,15 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     });
     if startup == 1 { app.invoke_search("".into(), 0); }
-    app.run()
+    // Keep the event loop alive while the file chooser is the only visible window.
+    // Closing the main window explicitly still exits the application.
+    app.window().on_close_requested(|| {
+        let _ = slint::quit_event_loop();
+        slint::CloseRequestResponse::HideWindow
+    });
+    app.show()?;
+    slint::run_event_loop_until_quit()?;
+    app.hide()
 }
 #[cfg(test)]
 mod tests {

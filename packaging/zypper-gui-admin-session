@@ -222,14 +222,92 @@ with os.fdopen(fd, 'rb') as source:
 """
 
 
-def verified_signature(output, rc):
-    upper = output.upper()
-    return (rc == 0 and not any(x in upper for x in ('NOKEY', 'NOTTRUSTED', 'NOT OK', 'BAD SIGNATURE'))
-            and any('SIGNATURE' in line and line.rstrip().endswith(': OK') for line in upper.splitlines()))
+MAX_KEY_BYTES = 24 * 1024
+
+def validate_key_request(armor, fingerprint):
+    if not re.fullmatch(r'(?:[A-F0-9]{40}|[A-F0-9]{64})', fingerprint):
+        raise ValueError('Invalid public key fingerprint')
+    if not armor.isascii() or not 0 < len(armor) <= MAX_KEY_BYTES:
+        raise ValueError('Public key must be ASCII-armored and at most 24 KiB')
+    body = armor.strip()
+    if not body.startswith('-----BEGIN PGP PUBLIC KEY BLOCK-----') or not body.endswith('-----END PGP PUBLIC KEY BLOCK-----') or body.count('-----BEGIN ') != 1 or body.count('-----END ') != 1:
+        raise ValueError('Exactly one ASCII-armored public key is required')
+
+
+def check_key_listing(text, expected):
+    records = [line.split(':') for line in text.splitlines()]
+    pubs = [r for r in records if r[0] == 'pub']
+    if len(pubs) != 1 or len(pubs[0]) < 2 or pubs[0][1] in ('r', 'e', 'd', 'i') or any(r[0] in ('sec', 'ssb') for r in records):
+        raise ValueError('Invalid, expired, revoked or multiple public keys')
+    primary = next((r[9] for r in records if r[0] == 'fpr' and len(r) > 9), '')
+    if primary.upper() != expected:
+        raise ValueError('Public key fingerprint does not match the reviewed key')
+
+
+def import_public_key(armor, fingerprint, uid):
+    validate_key_request(armor, fingerprint)
+    if uid <= 0:
+        raise ValueError('Key import requires an authenticated non-root user')
+    account = pwd.getpwuid(uid)
+    # Inspect as desktop user, not root. No arbitrary paths or network lookup.
+    data = armor.encode('ascii')
+    checked = subprocess.run(['/usr/bin/gpg', '--no-options', '--batch', '--no-tty', '--no-autostart', '--no-default-keyring', '--with-colons', '--with-fingerprint', '--with-subkey-fingerprint', '--show-keys'],
+        input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={**ENV, 'HOME': account.pw_dir, 'GNUPGHOME': os.path.join(account.pw_dir, '.gnupg')},
+        user=uid, group=account.pw_gid, extra_groups=os.getgrouplist(account.pw_name, account.pw_gid), umask=0o077, timeout=30)
+    if checked.returncode:
+        raise ValueError('GPG could not inspect the public key')
+    check_key_listing(checked.stdout.decode('utf-8', 'replace'), fingerprint)
+    # Use only the already-reviewed bytes in a root-owned private directory.
+    with tempfile.TemporaryDirectory(prefix='zypper-gui-key-', dir='/var/tmp') as private:
+        path = os.path.join(private, 'publisher.asc')
+        with open(path, 'xb') as key:
+            key.write(data)
+        result = subprocess.run(['/usr/bin/rpmkeys', '--import', path], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=60)
+        return result.returncode, result.stdout, result.stderr
+
+
+def local_signature_policy(output, rc, path):
+    """Fail closed on unfamiliar rpm -Kv output; only known digest/signature records."""
+    digests = set()
+    signatures = []
+    for line in output.splitlines():
+        line = line.strip()
+        if not line or line == path + ':':
+            continue
+        match = re.fullmatch(r'(Header SHA(?:1|256|512)|Payload SHA(?:256|512)(?: ALT)?|MD5) digest: OK', line, re.I)
+        if match:
+            digests.add(match[1].upper())
+            continue
+        match = re.fullmatch(r'(?:Header )?V[0-9]+ [A-Za-z0-9_/-]+ Signature, key ID [0-9a-f]{8,64}: (OK|NOKEY)', line, re.I)
+        if match:
+            signatures.append(match[1].upper())
+            continue
+        return 'blocked'
+    if not {'HEADER SHA256', 'PAYLOAD SHA256'} <= digests:
+        return 'blocked'
+    if signatures and all(x == 'OK' for x in signatures) and rc == 0:
+        return 'verified'
+    if signatures and 'NOKEY' in signatures and rc == 1:
+        return 'missing-key'
+    if not signatures and rc == 0:
+        return 'unsigned'
+    return 'blocked'
+
+
+def local_signature_exception(node, message, committed, expected):
+    # Upstream PROMPT_ARI_RPM_DOWNLOAD_PROBLEM = 4. Never allow an install,
+    # repository, file conflict or other package download override.
+    return (committed and expected is not None and node.get('id') == '4'
+            and message.strip() == expected
+            and {'a', 'i'} <= {o.get('value') for o in node.findall('option')})
 
 
 @contextmanager
 def stage_local_rpm(target, uid, directory='/var/tmp'):
+    allow_unverified = target.endswith('\nallow-unverified')
+    if allow_unverified:
+        target = target.removesuffix('\nallow-unverified')
     path, sep, expected = target.rpartition('\n')
     if not sep or not re.fullmatch(r'[0-9a-f]{64}', expected) or not path.startswith('/') or not path.endswith('.rpm') or len(path) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in path):
         raise ValueError('Invalid local RPM path or SHA-256')
@@ -254,22 +332,36 @@ def stage_local_rpm(target, uid, directory='/var/tmp'):
             raise ValueError('RPM changed since inspection. Choose the file again.')
         check = subprocess.run(['/usr/bin/rpm', '-Kv', '--', staged], stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=60)
-        if not verified_signature((check.stdout + check.stderr).decode('utf-8', 'replace'), check.returncode):
-            raise ValueError('Local RPM lacks a verified trusted signature. GUI installation refused; review separately in Konsole.')
+        policy = local_signature_policy((check.stdout + check.stderr).decode('utf-8', 'replace'), check.returncode, staged)
+        if policy == 'blocked' or (policy != 'verified' and not allow_unverified):
+            raise ValueError('RPM verification failed or publisher was not explicitly accepted. Choose the file again.')
+        if policy == 'verified' and allow_unverified:
+            raise ValueError('RPM verification status changed. Verify again before installing.')
         query = subprocess.run(['/usr/bin/rpm', '-qp', '--queryformat', '%{NAME}\n%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n', '--', staged],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, timeout=30)
         fields = query.stdout.decode('utf-8', 'replace').splitlines()
         if query.returncode or len(fields) != 2 or not package_target(fields[0]) or not re.fullmatch(r'[A-Za-z0-9_.+~^:-]{1,512}', fields[1]):
             raise ValueError('Invalid staged RPM metadata')
-        yield staged, actual, fields[0], fields[1]
+        yield staged, actual, fields[0], fields[1], policy
 
 
 def local_rpm_transaction(target, uid, output=None, log_created=None):
     if output is None:
         output = sys.stdout.buffer
-    with stage_local_rpm(target, uid) as (staged, digest, name, version):
-        cmd = ['/usr/bin/zypper', '--xmlout', '--no-refresh', 'install', '--', staged]
-        rc = transaction_lab(cmd, output=output, log_created=log_created, staged_info=f'{name} {version}; SHA-256 {digest}; trusted signature verified')
+    with stage_local_rpm(target, uid) as (staged, digest, name, version, policy):
+        # The option is confined to the temporary repository for this single
+        # explicitly selected command-line RPM. All other prompts stay strict.
+        cmd = ['/usr/bin/zypper', '--xmlout', '--no-refresh', 'install']
+        if policy == 'unsigned':
+            cmd.append('--allow-unsigned-rpm')
+        cmd.extend(['--', staged])
+        expected_nokey = None
+        if policy == 'missing-key':
+            edition = version.removeprefix('0:')
+            expected_nokey = f'{name}-{edition} (Plain RPM files cache): Signature verification failed [4-Signatures public key is not available]'
+        publisher = 'trusted signature verified' if policy == 'verified' else 'UNVERIFIED PUBLISHER'
+        rc = transaction_lab(cmd, output=output, log_created=log_created,
+            staged_info=f'{name} {version}; SHA-256 {digest}; {publisher}', local_nokey=expected_nokey)
         if rc == 0:
             try:
                 result = subprocess.run(['/usr/bin/rpm', '-q', '--queryformat', '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n', '--', name],
@@ -353,7 +445,7 @@ def interactive_lab(cmd, initial=b'', input_fd=0, output=None):
     deadline = time.monotonic() + IDLE
     stop_attempted = False
     try:
-        output.write(b'LAB10\n'); output.flush()
+        output.write(b'LAB11\n'); output.flush()
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -446,7 +538,7 @@ def interactive_lab(cmd, initial=b'', input_fd=0, output=None):
                 pass
 
 
-def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_info=None, log_created=None):
+def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_info=None, log_created=None, local_nokey=None):
     """Before commit: fail closed. After commit: never signal the RPM process.
     If the client disappears, drain the PTY and log until Zypper exits.
     Unknown post-commit prompts require operator intervention; never guess an answer.
@@ -465,6 +557,7 @@ def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_inf
     kind = None
     warned_unresolved = False
     last_message = ''
+    last_message_is_error = False
     has_summary = False
     buf = b''
     total = 0
@@ -506,7 +599,7 @@ def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_inf
         child = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=ENV, umask=0o022, preexec_fn=attach_terminal)
         os.close(slave); slave = -1
         record(f'Zypper PID: {child.pid}\n'.encode())
-        emit(b'LAB10\n')
+        emit(b'LAB11\n')
         emit(f'LOG {log.name}\n'.encode())
         if staged_info:
             record(f'Staged RPM: {staged_info}\n'.encode())
@@ -537,6 +630,7 @@ def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_inf
                         for _, node in parser.read_events():
                             if node.tag == 'message':
                                 last_message = ''.join(node.itertext())
+                                last_message_is_error = node.get('type') == 'error'
                             elif node.tag == 'install-summary':
                                 has_summary = any(n.tag == 'solvable' for n in node.iter())
                                 node.clear()
@@ -548,10 +642,16 @@ def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_inf
                                 if kind == '1':
                                     has_summary = False  # Solver decisions invalidate the previous plan.
                                 pending = transaction_answers(node, last_message, committed)
+                                if last_message_is_error and local_signature_exception(node, last_message, committed, local_nokey):
+                                    pending.add('i')
+                                    local_nokey = None  # One explicitly identified local RPM only.
+                                    record(b'Local RPM missing-key exception offered; awaiting explicit answer.\n')
+                                    emit(b'LOCAL_NOKEY\n')
                                 # Explicit final approval only after a nonempty plan.
                                 if kind == '0' and (committed or not has_summary):
                                     pending.discard('y')
                                 last_message = ''
+                                last_message_is_error = False
                                 node.clear()
                     except (ET.ParseError, ValueError):
                         if not committed:
@@ -604,6 +704,8 @@ def transaction_lab(cmd, input_fd=0, output=None, log_dir='/var/log', staged_inf
                         # Set the guard BEFORE writing the approval to Zypper.
                         committed = True
                         record(b'\nFINAL APPROVAL RECEIVED; termination disabled.\n')
+                    if answer == 'i':
+                        record(b'Explicit local RPM missing-key exception approved.\n')
                     os.write(master, line + b'\n')
                     pending = None; kind = None
                     deadline = time.monotonic() + IDLE
@@ -696,7 +798,7 @@ def main():
     def remember_log(path):
         nonlocal last_log
         last_log = path
-    print('READY LAB10 2.0.0-rc.2', flush=True)
+    print('READY LAB11 2.0.0-rc.3', flush=True)
     # Unbuffered reads prevent select from missing a buffered request.
     buf = b''
     deadline = time.monotonic() + IDLE
@@ -746,6 +848,8 @@ def main():
                     break
                 if parts == ['last-log']:
                     rc, out, err = 0, read_session_log(last_log), b''
+                elif len(parts) == 3 and parts[0] == 'import-public-key':
+                    rc, out, err = import_public_key(parts[1], parts[2], int(os.environ['PKEXEC_UID']))
                 else:
                     cmd = command(parts)
                     result = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, umask=0o022 if cmd[0] == BASE[0] else 0o077, timeout=600)

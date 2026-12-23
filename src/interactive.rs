@@ -138,11 +138,20 @@ fn no_updates(verb: &str, code: i32, empty_plan: bool, stopped: bool, declined: 
         && code == 0 && empty_plan && !stopped && !declined && !committed
 }
 
+fn staged_display(info: &str) -> String {
+    if let Some((identity, rest)) = info.split_once("; SHA-256 ") {
+        if let Some((_, publisher)) = rest.split_once("; ") {
+            return format!("{identity} — {publisher}");
+        }
+    }
+    info.to_owned()
+}
+
 fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> Result<String,String> {
     if !crate::package_variant::MODES.contains(&verb.strip_prefix("live-").unwrap_or(verb)) && !matches!(verb,"dup"|"up"|"update"|"verify"|"install"|"remove"|"reinstall"|"rpm"|"live-install"|"live-remove"|"live-reinstall"|"live-verify" | "live-rpm" | "live-dup" | "live-up") { return Err("Unsupported preview command".into()); }
     let real = verb.starts_with("live-");
     let (reservation, mut child, mut input, stdout) = crate::admin_session::take_lab(verb, target)?;
-    enum Frame { Line(String), LogPath(String), Staged(String), Check(String), End(i32) }
+    enum Frame { Line(String), LogPath(String), Staged(String), LocalNoKey, Check(String), End(i32) }
     let (line_tx,line_rx) = mpsc::sync_channel::<Result<Frame,String>>(64);
     let reader_thread = std::thread::spawn(move || {
         let mut reader = stdout;
@@ -170,6 +179,8 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                     line_tx.send(Ok(Frame::LogPath(header[4..].trim().to_owned()))).map_err(|_| "Window closed")?;
                 } else if real && header.starts_with("STAGED ") {
                     line_tx.send(Ok(Frame::Staged(header[7..].trim().to_owned()))).map_err(|_| "Window closed")?;
+                } else if real && header.trim() == "LOCAL_NOKEY" {
+                    line_tx.send(Ok(Frame::LocalNoKey)).map_err(|_| "Window closed")?;
                 } else if real && header.starts_with("CHECK ") {
                     line_tx.send(Ok(Frame::Check(header[6..].trim().to_owned()))).map_err(|_| "Window closed")?;
                 } else if let Some(value) = header.strip_prefix("END ") {
@@ -192,6 +203,7 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
     let mut log_path = String::new();
     let mut staged_info = String::new();
     let mut installed_check = String::new();
+    let mut local_nokey = false;
     let result = (|| -> Result<String,String> {
         let mut plan_ready = false; let mut empty_plan = false; let mut declined = false; let mut summary = String::new(); let mut fragment = String::new(); let mut context = String::new(); let mut message_xml = String::new(); let mut last_message = String::new(); let mut last = Instant::now();
         loop {
@@ -211,7 +223,8 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                 Err(_) => return Err("Output reader disconnected".into()),
                 Ok(Err(e)) => return Err(e),
                 Ok(Ok(Frame::LogPath(path))) => { let _ = tx.send(Event::Log(format!("Private supervisor log: {path}"))); let _ = tx.send(Event::LogAvailable); log_path = path; },
-                Ok(Ok(Frame::Staged(info))) => { let _ = tx.send(Event::Log(format!("Staged RPM: {info}"))); let _ = tx.send(Event::Staged(info.clone())); staged_info = info; },
+                Ok(Ok(Frame::Staged(info))) => { let _ = tx.send(Event::Log(format!("Staged RPM: {info}"))); let _ = tx.send(Event::Staged(staged_display(&info))); staged_info = info; },
+                Ok(Ok(Frame::LocalNoKey)) => { local_nokey = true; },
                 Ok(Ok(Frame::Check(info))) => { let _ = tx.send(Event::Log(info.clone())); installed_check = info; },
                 Ok(Ok(Frame::End(code))) => {
                     ended = true;
@@ -296,18 +309,24 @@ fn live(verb: &str, target: &str, tx: &Sender<Event>, rx: &Receiver<Reply>) -> R
                         empty_plan = false;
                         if id == "1" { plan_ready = false; }
                         let mut prompt = parse_prompt_mode(xml, prompt_context, false, real)?;
-                        if verb == "live-rpm" && !staged_info.is_empty() { prompt.text = format!("Verified local RPM: {staged_info}\n\n{}", prompt.text); }
+                        if verb == "live-rpm" && !staged_info.is_empty() { prompt.text = format!("Selected local RPM: {}\n\n{}", staged_display(&staged_info), prompt.text); }
                         if real {
                             if committed {
                                 prompt.options.retain(|(v,_)| (matches!(id,"0"|"10"|"11"|"13"|"15"|"16"|"17"|"24") && v == "n") || (id == "1" && v == "c") || (matches!(id,"4"|"5"|"6"|"7"|"8"|"21") && matches!(v.as_str(),"a"|"r")) || (id == "14" && v == "r") || (id == "18" && v == "discard"));
                                 if prompt.options.is_empty() { return Err("Unsupported prompt after approval. Transaction supervisor will preserve Zypper; consult its log before doing anything else.".into()); }
+                                if local_nokey && verb == "live-rpm" && staged_info.ends_with("UNVERIFIED PUBLISHER") && id == "4" {
+                                    prompt.title = "Unknown publisher".into();
+                                    prompt.text = "The signing key for the selected local RPM is missing. Only continue if you trust the download source. Software can make changes to your system.".into();
+                                    prompt.options = vec![("a".into(), "Cancel installation".into()), ("i".into(), "Install anyway — only this RPM".into())];
+                                }
                             } else if id == "0" {
                                 if !plan_ready { prompt.options.retain(|(v,_)| v == "n"); }
-                                for (v,label) in &mut prompt.options { *label = if v == "y" { "Apply changes to system".into() } else { "Cancel transaction".into() }; }
+                                for (v,label) in &mut prompt.options { *label = if v == "y" { if verb == "live-rpm" && staged_info.ends_with("UNVERIFIED PUBLISHER") { "Install anyway — apply planned changes".into() } else { "Apply changes to system".into() } } else { "Cancel transaction".into() }; }
                             } else if id == "10" {
                                 for (v,label) in &mut prompt.options { if v == "y" { *label = "Accept displayed license for real installation".into(); } }
                             }
                         }
+                        local_nokey = false;
                         let answer = match ask(prompt,tx,rx) {
                             Ok(answer) => answer,
                             Err(e) if e == "Preview cancelled by user" && !committed => {

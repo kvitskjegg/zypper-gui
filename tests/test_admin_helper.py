@@ -16,6 +16,60 @@ spec = importlib.util.spec_from_loader(loader.name, loader)
 helper = importlib.util.module_from_spec(spec)
 loader.exec_module(helper)
 
+class KeyImportTests(unittest.TestCase):
+    armor = "-----BEGIN PGP PUBLIC KEY BLOCK-----\n\nYWJj\n-----END PGP PUBLIC KEY BLOCK-----\n"
+    fingerprint = "0C93DB12AED47A34C129979D87572EC9285BE872"
+    listing = "pub:-:4096:1:285BE872:0:0::::scSC:\nfpr:::::::::0C93DB12AED47A34C129979D87572EC9285BE872:\nuid:::::::::Example publisher:"
+
+    def test_bounded_public_key_only(self):
+        helper.validate_key_request(self.armor, self.fingerprint)
+        for bad in (self.armor * 2, self.armor.replace("PUBLIC", "PRIVATE"), "/etc/shadow", self.armor + "junk", "x" * (helper.MAX_KEY_BYTES + 1)):
+            with self.assertRaises(ValueError):
+                helper.validate_key_request(bad, self.fingerprint)
+        with self.assertRaises(ValueError):
+            helper.validate_key_request(self.armor, "285BE872")
+
+    def test_reviewed_fingerprint_and_single_certificate(self):
+        helper.check_key_listing(self.listing, self.fingerprint)
+        for bad in (self.listing + "\n" + self.listing, self.listing.replace("pub:-", "pub:e"), self.listing.replace("pub:", "sec:"), "pub"):
+            with self.assertRaises(ValueError):
+                helper.check_key_listing(bad, self.fingerprint)
+        with self.assertRaises(ValueError):
+            helper.check_key_listing(self.listing, "A" * 40)
+
+    def test_no_import_on_mismatch(self):
+        from types import SimpleNamespace
+        account = SimpleNamespace(pw_gid=1000, pw_name="tester", pw_dir="/home/tester")
+        with patch.object(helper.pwd, "getpwuid", return_value=account), patch.object(helper.os, "getgrouplist", return_value=[1000]), patch.object(helper.subprocess, "run", return_value=CompletedProcess([], 0, self.listing.encode(), b"")) as run:
+            with self.assertRaises(ValueError):
+                helper.import_public_key(self.armor, "A" * 40, 1000)
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(run.call_args.kwargs["user"], 1000)
+            self.assertEqual(run.call_args.kwargs["input"], self.armor.encode())
+
+    def test_import_only_reviewed_bytes(self):
+        from types import SimpleNamespace
+        account = SimpleNamespace(pw_gid=1000, pw_name="tester", pw_dir="/home/tester")
+        def run(args, **kwargs):
+            if args[0] == "/usr/bin/gpg":
+                self.assertEqual(kwargs["input"], self.armor.encode())
+                self.assertEqual(kwargs["user"], 1000)
+                return CompletedProcess(args, 0, self.listing.encode(), b"")
+            self.assertEqual(args[:2], ["/usr/bin/rpmkeys", "--import"])
+            path = pathlib.Path(args[2])
+            self.assertEqual(path.read_bytes(), self.armor.encode())
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            return CompletedProcess(args, 0, b"", b"")
+        with patch.object(helper.pwd, "getpwuid", return_value=account), patch.object(helper.os, "getgrouplist", return_value=[1000]), patch.object(helper.subprocess, "run", side_effect=run) as mock:
+            self.assertEqual(helper.import_public_key(self.armor, self.fingerprint, 1000), (0, b"", b""))
+            self.assertEqual(mock.call_count, 2)
+            self.assertFalse(pathlib.Path(mock.call_args.args[0][2]).exists())
+
+    def test_import_not_generic_command(self):
+        with self.assertRaises(ValueError):
+            helper.command(["import-public-key", self.armor, self.fingerprint])
+
+
 class AdminTests(unittest.TestCase):
     def test_refresh_fixed_command(self):
         self.assertEqual(helper.command(['refresh']), ['/usr/bin/zypper', '--non-interactive', 'refresh'])
@@ -156,7 +210,7 @@ class LabTests(unittest.TestCase):
         p = '<prompt id="1"><description>Missing &apos;libuuid&apos;</description><option value="1"/><option value="2"/></prompt>'
         q = '<prompt id="1"><description>Missing python313-cbor2</description><option value="1"/><option value="2"/></prompt>'
         rc, out = self.run_fixture([(p,'1'),(q,'2')], ['1','2'])
-        self.assertEqual(rc,0); self.assertIn(b'LAB10\n',out); self.assertIn(b'</stream>',out); self.assertNotIn(b'\r\n1\r\n',out); self.assertNotIn(b'\r\n2\r\n',out)
+        self.assertEqual(rc,0); self.assertIn(b'LAB11\n',out); self.assertIn(b'</stream>',out); self.assertNotIn(b'\r\n1\r\n',out); self.assertNotIn(b'\r\n2\r\n',out)
 
     def test_wrong_answer_rejected(self):
         p = '<prompt id="1"><option value="1"/></prompt>'
@@ -238,9 +292,9 @@ sys.exit(h['main']())
                 self.assertLess(len(data), 4096)
             return data
         try:
-            self.assertEqual(line(), b'READY LAB10 2.0.0-rc.2\n')
+            self.assertEqual(line(), b'READY LAB11 2.0.0-rc.3\n')
             for request in (('lab','verify'), ('lab','dup'), ('lab','install','plocate-gui'), ('lab','rpm','/tmp/file with spaces.rpm')):
-                send(*request); self.assertEqual(line(), b'LAB10\n')
+                send(*request); self.assertEqual(line(), b'LAB11\n')
                 payload = b''
                 while True:
                     header = line()
@@ -252,7 +306,7 @@ sys.exit(h['main']())
                 self.assertIn(b'END 99',payload)
                 self.assertIn(b'</stream>',payload)
                 proc.stdin.write(b'ACK\n'); proc.stdin.flush(); self.assertEqual(line(), b'RESUMED\n')
-            send('lab','install','stop-fixture'); self.assertEqual(line(), b'LAB10\n')
+            send('lab','install','stop-fixture'); self.assertEqual(line(), b'LAB11\n')
             header = line(); kind,size = header.split(); self.assertEqual(kind,b'DATA'); exact(int(size))
             proc.stdin.write(b'STOP\n'); proc.stdin.flush()
             while True:
@@ -321,7 +375,7 @@ class TransactionTests(unittest.TestCase):
             self.assertIsNone(helper.disconnect_answer('999',{'a','n'}))
         self.assertEqual(helper.transaction_answers(ET.fromstring(self.confirm),committed=True),{'n'})
 
-    def fixture(self, events, actions):
+    def fixture(self, events, actions, **kwargs):
         import tempfile, time
         code = "import sys,os,time\nassert os.isatty(0)\nassert os.umask(0o022)==0o022\nprint('<stream>',flush=True)\n"
         for xml, expected in events:
@@ -331,7 +385,7 @@ class TransactionTests(unittest.TestCase):
         code += "print('</stream>',flush=True)\n"
         with tempfile.TemporaryDirectory() as d:
             r,w=os.pipe(); out=io.BytesIO(); results=[]
-            thread=threading.Thread(target=lambda: results.append(helper.transaction_lab([sys.executable,'-u','-c',code],r,out,d)),daemon=True)
+            thread=threading.Thread(target=lambda: results.append(helper.transaction_lab([sys.executable,'-u','-c',code],r,out,d,**kwargs)),daemon=True)
             thread.start()
             try:
                 for index, answer in enumerate(actions):
@@ -347,6 +401,15 @@ class TransactionTests(unittest.TestCase):
             finally:
                 if w is not None: os.close(w)
                 thread.join(3); os.close(r)
+
+    def test_local_nokey_explicit_and_one_time(self):
+        msg = 'demo-1-1.noarch (Plain RPM files cache): Signature verification failed [4-Signatures public key is not available]'
+        error = '<message type="error">'+msg+'</message>'
+        prompt = '<prompt id="4"><option value="a"/><option value="r"/><option value="i"/></prompt>'
+        rc,log = self.fixture([(self.summary,None),(self.confirm,'y'),(error,None),(prompt,'i'),(error,None),(prompt,'a')],['y','i','i'],local_nokey=msg)
+        self.assertEqual(rc,125)
+        self.assertEqual(log.count('Explicit local RPM missing-key exception approved'),1)
+        self.assertIn('negative reply a to prompt 4',log)
 
     def test_stop_before_approval(self):
         rc,log=self.fixture([(self.summary,None),(self.confirm,'y')],['STOP'])
@@ -397,9 +460,31 @@ class TransactionTests(unittest.TestCase):
 
 class LocalRpmStagingTests(unittest.TestCase):
     def test_signature_policy(self):
-        self.assertTrue(helper.verified_signature('Header V4 RSA/SHA256 Signature, key ID abcd: OK\nPayload SHA256 digest: OK', 0))
-        for text, rc in [('Payload SHA256 digest: OK',0), ('Signature: NOKEY',0), ('Signature: OK\nPayload digest: NOT OK',0), ('Signature: OK',1)]:
-            self.assertFalse(helper.verified_signature(text,rc))
+        digests = 'Header SHA256 digest: OK\nPayload SHA256 digest: OK\n'
+        sig = 'Header V4 EdDSA/SHA512 Signature, key ID bb6794d1: '
+        for text, rc, expected in [
+            (sig+'OK\n'+digests,0,'verified'),
+            (sig+'NOKEY\n'+digests,1,'missing-key'),
+            (digests,0,'unsigned'),
+            (digests,1,'blocked'),
+            (sig+'NOKEY\n'+digests+'Payload digest: NOT OK',1,'blocked'),
+            (sig+'NOTTRUSTED\n'+digests,1,'blocked'),
+            (sig+'BAD\n'+digests,1,'blocked'),
+            (sig+'OK',0,'blocked'),
+            (sig+'OK\n'+digests+'unknown error',0,'blocked'),
+        ]:
+            self.assertEqual(helper.local_signature_policy(text,rc,'/tmp/package.rpm'),expected)
+
+    def test_exact_missing_key_exception(self):
+        msg = 'demo-1-1.noarch (Plain RPM files cache): Signature verification failed [4-Signatures public key is not available]'
+        prompt = ET.fromstring('<prompt id="4"><option value="a"/><option value="r"/><option value="i"/></prompt>')
+        self.assertTrue(helper.local_signature_exception(prompt,msg,True,msg))
+        self.assertFalse(helper.local_signature_exception(prompt,msg,False,msg))
+        self.assertFalse(helper.local_signature_exception(prompt,msg,True,None))
+        for altered in (msg.replace('demo','dependency'),msg.replace('Plain RPM files cache','repo-oss'),msg.replace('4-Signatures public key is not available','2-Bad signature'),msg+'\nOther error'):
+            self.assertFalse(helper.local_signature_exception(prompt,altered,True,msg))
+        prompt.set('id','7')
+        self.assertFalse(helper.local_signature_exception(prompt,msg,True,msg))
 
     def test_invalid_target(self):
         for target in ('/tmp/a.rpm', 'https://example.org/a.rpm\n'+'a'*64, '/tmp/a.rpm\nwrong', '/tmp/a.rpm\n'+'a'*64):
@@ -417,10 +502,10 @@ class LocalRpmStagingTests(unittest.TestCase):
             expected = hashlib.sha256(source.read_bytes()).hexdigest()
             def fake_rpm(cmd, **kw):
                 if cmd[0] != '/usr/bin/rpm': return original_run(cmd, **kw)
-                return CompletedProcess(cmd,0,b'Header Signature: OK\n' if '-Kv' in cmd else b'demo\n0:1.0-1.noarch\n',b'')
+                return CompletedProcess(cmd,0,b'Header V4 RSA/SHA256 Signature, key ID 12345678: OK\nHeader SHA256 digest: OK\nPayload SHA256 digest: OK\n' if '-Kv' in cmd else b'demo\n0:1.0-1.noarch\n',b'')
             with patch.object(helper.subprocess,'run',side_effect=fake_rpm):
-                with helper.stage_local_rpm(str(source)+'\n'+expected,uid,d) as (copy,digest,name,version):
-                    self.assertEqual(digest,expected); self.assertEqual(name,'demo'); self.assertEqual(version,'0:1.0-1.noarch')
+                with helper.stage_local_rpm(str(source)+'\n'+expected,uid,d) as (copy,digest,name,version,policy):
+                    self.assertEqual(policy,'verified'); self.assertEqual(digest,expected); self.assertEqual(name,'demo'); self.assertEqual(version,'0:1.0-1.noarch')
                     self.assertEqual(os.stat(copy).st_mode & 0o777,0o400)
                     self.assertEqual(os.stat(os.path.dirname(copy)).st_mode & 0o777,0o700)
                     source.write_bytes(b'changed'); self.assertEqual(pathlib.Path(copy).read_bytes(),b'fixture data')
@@ -439,9 +524,19 @@ class LocalRpmStagingTests(unittest.TestCase):
     def test_local_transaction_uses_only_staged_file(self):
         from contextlib import nullcontext
         output=io.BytesIO()
-        with patch.object(helper,'stage_local_rpm',return_value=nullcontext(('/private/package.rpm','a'*64,'demo','0:1-1.noarch'))), patch.object(helper,'transaction_lab',return_value=0) as trans, patch.object(helper.subprocess,'run',return_value=CompletedProcess([],0,b'0:1-1.noarch\n',b'')):
+        with patch.object(helper,'stage_local_rpm',return_value=nullcontext(('/private/package.rpm','a'*64,'demo','0:1-1.noarch','verified'))), patch.object(helper,'transaction_lab',return_value=0) as trans, patch.object(helper.subprocess,'run',return_value=CompletedProcess([],0,b'0:1-1.noarch\n',b'')):
             self.assertEqual(helper.local_rpm_transaction('/original.rpm',1000,output),0)
             self.assertEqual(trans.call_args.args[0],['/usr/bin/zypper','--xmlout','--no-refresh','install','--','/private/package.rpm'])
             self.assertIn(b'CHECK Exact staged RPM version present',output.getvalue())
+
+    def test_unverified_local_command_scope(self):
+        from contextlib import nullcontext
+        for policy in ('unsigned','missing-key'):
+            with patch.object(helper,'stage_local_rpm',return_value=nullcontext(('/private/package.rpm','a'*64,'demo','0:1-1.noarch',policy))), patch.object(helper,'transaction_lab',return_value=1) as trans:
+                self.assertEqual(helper.local_rpm_transaction('/original.rpm',1000,io.BytesIO()),1)
+                self.assertEqual(trans.call_args.args[0],['/usr/bin/zypper','--xmlout','--no-refresh','install']+(['--allow-unsigned-rpm'] if policy=='unsigned' else [])+['--','/private/package.rpm'])
+                self.assertIn('UNVERIFIED PUBLISHER',trans.call_args.kwargs['staged_info'])
+                self.assertEqual(bool(trans.call_args.kwargs['local_nokey']),policy=='missing-key')
+
 
 if __name__ == '__main__': unittest.main()
